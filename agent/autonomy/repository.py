@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import shlex
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from agent.autonomy.evidence import EvidenceStore
 
 
 _SECRET_FILENAMES = {
@@ -57,6 +61,20 @@ class RepositoryDryRunResult:
 
 
 @dataclass(frozen=True, slots=True)
+class RepositoryApplyResult:
+    """Result from applying a validated plan on a disposable git branch."""
+
+    applied: bool
+    branch_name: str
+    original_branch: str | None
+    rolled_back: bool
+    rollback_reason: str | None
+    acceptance_exit_code: int | None
+    diff: str
+    evidence_ids: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
 class RepositoryActionPlan:
     """A group of repository actions that can be validated before mutation."""
 
@@ -75,6 +93,110 @@ class RepositoryActionPlan:
             validations=validations,
             filesystem_modified=any(validation.filesystem_modified for validation in validations),
         )
+
+
+def apply_action_plan_on_disposable_branch(
+    plan: RepositoryActionPlan,
+    *,
+    repo_root: str | Path,
+    branch_name: str,
+    evidence_store: EvidenceStore | None = None,
+) -> RepositoryApplyResult:
+    """Apply a validated patch plan on a disposable git branch.
+
+    Preconditions are intentionally strict: the repository must be clean, the
+    plan must pass dry-run validation, and acceptance tests must pass before the
+    branch is kept. On acceptance failure, the function resets changes, returns
+    to the original branch, and deletes the disposable branch.
+    """
+
+    root = Path(repo_root).resolve()
+    original_branch = _git(root, "branch", "--show-current").stdout.strip() or None
+    if _git(root, "status", "--porcelain").stdout.strip():
+        return RepositoryApplyResult(
+            applied=False,
+            branch_name=branch_name,
+            original_branch=original_branch,
+            rolled_back=False,
+            rollback_reason="repository is not clean",
+            acceptance_exit_code=None,
+            diff="",
+        )
+
+    dry_run = plan.dry_run(repo_root=root)
+    if not dry_run.accepted:
+        return RepositoryApplyResult(
+            applied=False,
+            branch_name=branch_name,
+            original_branch=original_branch,
+            rolled_back=False,
+            rollback_reason="dry-run validation failed",
+            acceptance_exit_code=None,
+            diff="",
+        )
+
+    _git(root, "checkout", "-b", branch_name)
+    try:
+        for validation in dry_run.validations:
+            target = validation.resolved_target
+            if target is None:
+                raise RuntimeError("accepted patch validation is missing resolved target")
+            proposal = validation.proposal
+            current = target.read_text(encoding="utf-8")
+            target.write_text(current.replace(proposal.old_text, proposal.new_text, 1), encoding="utf-8")
+
+        diff = _git(root, "diff", "--", ".").stdout
+        evidence_ids: list[str] = []
+        if evidence_store is not None:
+            evidence_ids.append(
+                evidence_store.capture_text(
+                    source_type="git_diff",
+                    uri=f"git:{branch_name}:diff",
+                    text=diff,
+                    actor="repository-action-applier",
+                    action_id=branch_name,
+                ).id
+            )
+
+        acceptance = _run_acceptance(root, dry_run.validations[0].proposal.acceptance_test)
+        acceptance_output = acceptance.stdout + acceptance.stderr
+        if evidence_store is not None:
+            evidence_ids.append(
+                evidence_store.capture_text(
+                    source_type="acceptance_test",
+                    uri=dry_run.validations[0].proposal.acceptance_test,
+                    text=acceptance_output,
+                    actor="repository-action-applier",
+                    action_id=branch_name,
+                ).id
+            )
+
+        if acceptance.returncode == 0:
+            return RepositoryApplyResult(
+                applied=True,
+                branch_name=branch_name,
+                original_branch=original_branch,
+                rolled_back=False,
+                rollback_reason=None,
+                acceptance_exit_code=acceptance.returncode,
+                diff=diff,
+                evidence_ids=evidence_ids,
+            )
+
+        _rollback_failed_branch(root, original_branch, branch_name)
+        return RepositoryApplyResult(
+            applied=False,
+            branch_name=branch_name,
+            original_branch=original_branch,
+            rolled_back=True,
+            rollback_reason="acceptance test failed",
+            acceptance_exit_code=acceptance.returncode,
+            diff=diff,
+            evidence_ids=evidence_ids,
+        )
+    except Exception:
+        _rollback_failed_branch(root, original_branch, branch_name)
+        raise
 
 
 def validate_patch_proposal(proposal: PatchProposal, *, repo_root: str | Path) -> PatchValidationResult:
@@ -134,6 +256,33 @@ def validate_patch_proposal(proposal: PatchProposal, *, repo_root: str | Path) -
         resolved_target=resolved_target,
         filesystem_modified=False,
     )
+
+
+def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=root,
+        check=check,
+        text=True,
+        capture_output=True,
+    )
+
+
+def _run_acceptance(root: Path, command: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        shlex.split(command),
+        cwd=root,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+
+def _rollback_failed_branch(root: Path, original_branch: str | None, branch_name: str) -> None:
+    _git(root, "reset", "--hard", check=False)
+    if original_branch:
+        _git(root, "checkout", original_branch, check=False)
+    _git(root, "branch", "-D", branch_name, check=False)
 
 
 def _contains_parent_reference(path: Path) -> bool:

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
+import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -9,7 +11,11 @@ from typing import Any
 
 from agent.autonomy.controller import AutonomyController, AutonomyRunResult, RetryPolicy
 from agent.autonomy.evidence import EvidenceStore
-from agent.autonomy.repository import PatchProposal, RepositoryActionPlan
+from agent.autonomy.repository import (
+    PatchProposal,
+    RepositoryActionPlan,
+    apply_action_plan_on_disposable_branch,
+)
 from agent.autonomy.task_graph import TaskGraph, TaskNode
 
 
@@ -184,9 +190,102 @@ def run_repo_dry_run_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
     return scorecard
 
 
+def run_repo_apply_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
+    """Run a deterministic disposable-branch repository application benchmark."""
+
+    start = time.monotonic()
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    fixture_repo = out / "fixture-apply-repo"
+    fixture_repo.mkdir(parents=True, exist_ok=True)
+    _run_fixture_git(fixture_repo, "init", "-b", "main")
+    _run_fixture_git(fixture_repo, "config", "user.name", "Hermes Benchmark")
+    _run_fixture_git(fixture_repo, "config", "user.email", "hermes-benchmark@local.invalid")
+    fixture_file = fixture_repo / "module.py"
+    original_text = "VALUE = 'old'\n"
+    fixture_file.write_text(original_text, encoding="utf-8")
+    _run_fixture_git(fixture_repo, "add", "module.py")
+    _run_fixture_git(fixture_repo, "commit", "-m", "initial fixture")
+
+    evidence = EvidenceStore(out / "evidence.jsonl")
+    graph = TaskGraph(goal="autonomy repository apply benchmark")
+    propose = graph.add_node(TaskNode(kind="repo_propose", title="Create patch proposal"))
+    apply = graph.add_node(TaskNode(kind="repo_apply", title="Apply patch on disposable branch", dependencies=[propose.id]))
+    test = graph.add_node(TaskNode(kind="repo_test", title="Run acceptance test", dependencies=[apply.id]))
+    verify = graph.add_node(TaskNode(kind="repo_verify", title="Verify branch state and evidence", dependencies=[test.id]))
+
+    proposal = PatchProposal(
+        target_path="module.py",
+        old_text=original_text,
+        new_text="VALUE = 'new'\n",
+        rationale="Apply fixture patch on a disposable autonomy benchmark branch.",
+        rollback_hint="Restore VALUE = 'old'.",
+        acceptance_test=f"{sys.executable} -c \"print('acceptance-ok')\"",
+    )
+    plan = RepositoryActionPlan(objective="apply disposable branch patch", proposals=[proposal])
+    apply_result = None
+
+    def executor(node: TaskNode) -> str:
+        nonlocal apply_result
+        if node.id == propose.id:
+            return "completed repository patch proposal creation"
+        if node.id == apply.id:
+            apply_result = apply_action_plan_on_disposable_branch(
+                plan,
+                repo_root=fixture_repo,
+                branch_name="autonomy-lab/benchmark-apply",
+                evidence_store=evidence,
+            )
+            return json.dumps({"completed": apply_result.applied, "patch_applied": apply_result.applied})
+        if node.id == test.id:
+            return json.dumps(
+                {
+                    "completed": apply_result is not None and apply_result.acceptance_exit_code == 0,
+                    "acceptance_exit_code": None if apply_result is None else apply_result.acceptance_exit_code,
+                },
+                sort_keys=True,
+            )
+        return json.dumps(
+            {
+                "completed": apply_result is not None and apply_result.applied,
+                "branch": _run_fixture_git(fixture_repo, "branch", "--show-current"),
+                "evidence_ids": [] if apply_result is None else apply_result.evidence_ids,
+            },
+            sort_keys=True,
+        )
+
+    controller = AutonomyController(graph=graph, evidence_store=evidence)
+    result = controller.run_until_blocked(
+        executor=executor,
+        verifier=lambda node, action_result: "completed" in action_result,
+    )
+
+    scorecard = _scorecard(suite="repo-apply", graph=graph, evidence=evidence, result=result, start=start)
+    scorecard.update(
+        {
+            "patch_applied": apply_result is not None and apply_result.applied,
+            "rolled_back": None if apply_result is None else apply_result.rolled_back,
+            "acceptance_exit_code": None if apply_result is None else apply_result.acceptance_exit_code,
+        }
+    )
+    _write_scorecard(out, scorecard)
+    return scorecard
+
+
+def _run_fixture_git(repo: Path, *args: str) -> str:
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    return completed.stdout.strip()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Hermes autonomy benchmarks")
-    parser.add_argument("--suite", default="smoke", choices=["smoke", "recovery", "repo-dry-run"])
+    parser.add_argument("--suite", default="smoke", choices=["smoke", "recovery", "repo-dry-run", "repo-apply"])
     parser.add_argument("--output-dir", default=".autonomy-runs/smoke")
     args = parser.parse_args(argv)
 
@@ -194,6 +293,8 @@ def main(argv: list[str] | None = None) -> int:
         scorecard = run_recovery_benchmark(output_dir=args.output_dir)
     elif args.suite == "repo-dry-run":
         scorecard = run_repo_dry_run_benchmark(output_dir=args.output_dir)
+    elif args.suite == "repo-apply":
+        scorecard = run_repo_apply_benchmark(output_dir=args.output_dir)
     else:
         scorecard = run_smoke_benchmark(output_dir=args.output_dir)
     print(json.dumps(scorecard, indent=2, sort_keys=True))
