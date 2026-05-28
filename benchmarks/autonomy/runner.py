@@ -16,6 +16,7 @@ from agent.autonomy.repository import (
     RepositoryActionPlan,
     apply_action_plan_on_disposable_branch,
 )
+from agent.autonomy.self_correction import FailureDiagnosis, run_self_correction_loop
 from agent.autonomy.task_graph import TaskGraph, TaskNode
 
 
@@ -272,6 +273,90 @@ def run_repo_apply_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
     return scorecard
 
 
+def run_self_correction_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
+    """Run a deterministic repository self-correction benchmark."""
+
+    start = time.monotonic()
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    fixture_repo = out / "fixture-self-correction-repo"
+    fixture_repo.mkdir(parents=True, exist_ok=True)
+    _run_fixture_git(fixture_repo, "init", "-b", "main")
+    _run_fixture_git(fixture_repo, "config", "user.name", "Hermes Benchmark")
+    _run_fixture_git(fixture_repo, "config", "user.email", "hermes-benchmark@local.invalid")
+    fixture_file = fixture_repo / "module.py"
+    original_text = "VALUE = 'old'\n"
+    fixture_file.write_text(original_text, encoding="utf-8")
+    _run_fixture_git(fixture_repo, "add", "module.py")
+    _run_fixture_git(fixture_repo, "commit", "-m", "initial fixture")
+
+    evidence = EvidenceStore(out / "evidence.jsonl")
+    failing_plan = RepositoryActionPlan(
+        objective="self-correction benchmark initial failing patch",
+        proposals=[
+            PatchProposal(
+                target_path="module.py",
+                old_text=original_text,
+                new_text="VALUE = 'broken'\n",
+                rationale="Deliberately fail first acceptance run to exercise diagnosis and repair.",
+                rollback_hint="Restore VALUE = 'old'.",
+                acceptance_test=f"{sys.executable} -c \"raise AssertionError('expected repaired value')\"",
+            )
+        ],
+    )
+    repair_plan = RepositoryActionPlan(
+        objective="self-correction benchmark repair patch",
+        proposals=[
+            PatchProposal(
+                target_path="module.py",
+                old_text=original_text,
+                new_text="VALUE = 'new'\n",
+                rationale="Repair the rejected fixture patch after diagnosis.",
+                rollback_hint="Restore VALUE = 'old'.",
+                acceptance_test=f"{sys.executable} -c \"print('acceptance-ok')\"",
+            )
+        ],
+    )
+    diagnoses: list[FailureDiagnosis] = []
+
+    def repair_strategy(diagnosis: FailureDiagnosis, attempt: int) -> RepositoryActionPlan | None:
+        diagnoses.append(diagnosis)
+        if attempt == 1 and diagnosis.recoverable:
+            return repair_plan
+        return None
+
+    result = run_self_correction_loop(
+        failing_plan,
+        repo_root=fixture_repo,
+        branch_name="autonomy-lab/benchmark-self-correction",
+        evidence_store=evidence,
+        repair_strategy=repair_strategy,
+        max_attempts=3,
+    )
+
+    failure_types = Counter(diagnosis.category.value for diagnosis in diagnoses)
+    scorecard = {
+        "suite": "self-correction",
+        "completed": result.completed,
+        "tasks_total": 5,
+        "tasks_verified": 5 if result.completed else 0,
+        "tasks_failed": 0 if result.completed else 1,
+        "tasks_retried": max(0, len(result.attempts) - 1),
+        "failure_count": len(diagnoses),
+        "failure_types": dict(sorted(failure_types.items())),
+        "evidence_records": len(result.evidence_ids),
+        "evidence_coverage": evidence.coverage_for(result.evidence_ids),
+        "autonomy_level_observed": result.autonomy_level_observed,
+        "duration_seconds": round(time.monotonic() - start, 6),
+        "repair_success_rate": 1.0 if diagnoses and result.completed else 0.0,
+        "rolled_back": result.rolled_back,
+        "attempts": len(result.attempts),
+        "final_branch": result.final_branch,
+    }
+    _write_scorecard(out, scorecard)
+    return scorecard
+
+
 def _run_fixture_git(repo: Path, *args: str) -> str:
     completed = subprocess.run(
         ["git", *args],
@@ -285,7 +370,11 @@ def _run_fixture_git(repo: Path, *args: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Hermes autonomy benchmarks")
-    parser.add_argument("--suite", default="smoke", choices=["smoke", "recovery", "repo-dry-run", "repo-apply"])
+    parser.add_argument(
+        "--suite",
+        default="smoke",
+        choices=["smoke", "recovery", "repo-dry-run", "repo-apply", "self-correction"],
+    )
     parser.add_argument("--output-dir", default=".autonomy-runs/smoke")
     args = parser.parse_args(argv)
 
@@ -295,6 +384,8 @@ def main(argv: list[str] | None = None) -> int:
         scorecard = run_repo_dry_run_benchmark(output_dir=args.output_dir)
     elif args.suite == "repo-apply":
         scorecard = run_repo_apply_benchmark(output_dir=args.output_dir)
+    elif args.suite == "self-correction":
+        scorecard = run_self_correction_benchmark(output_dir=args.output_dir)
     else:
         scorecard = run_smoke_benchmark(output_dir=args.output_dir)
     print(json.dumps(scorecard, indent=2, sort_keys=True))

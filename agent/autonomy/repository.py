@@ -71,6 +71,7 @@ class RepositoryApplyResult:
     rollback_reason: str | None
     acceptance_exit_code: int | None
     diff: str
+    acceptance_output: str = ""
     evidence_ids: list[str] = field(default_factory=list)
 
 
@@ -180,6 +181,7 @@ def apply_action_plan_on_disposable_branch(
                 rollback_reason=None,
                 acceptance_exit_code=acceptance.returncode,
                 diff=diff,
+                acceptance_output=acceptance_output,
                 evidence_ids=evidence_ids,
             )
 
@@ -192,6 +194,7 @@ def apply_action_plan_on_disposable_branch(
             rollback_reason="acceptance test failed",
             acceptance_exit_code=acceptance.returncode,
             diff=diff,
+            acceptance_output=acceptance_output,
             evidence_ids=evidence_ids,
         )
     except Exception:
