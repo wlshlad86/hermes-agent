@@ -9,6 +9,7 @@ from typing import Any
 
 from agent.autonomy.controller import AutonomyController, AutonomyRunResult, RetryPolicy
 from agent.autonomy.evidence import EvidenceStore
+from agent.autonomy.repository import PatchProposal, RepositoryActionPlan
 from agent.autonomy.task_graph import TaskGraph, TaskNode
 
 
@@ -111,14 +112,88 @@ def run_recovery_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
     return scorecard
 
 
+def run_repo_dry_run_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
+    """Run a deterministic benchmark for dry-run repository patch planning."""
+
+    start = time.monotonic()
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    fixture_repo = out / "fixture-repo"
+    fixture_repo.mkdir(parents=True, exist_ok=True)
+    fixture_file = fixture_repo / "module.py"
+    original_text = "OLD = True\n"
+    fixture_file.write_text(original_text, encoding="utf-8")
+
+    evidence = EvidenceStore(out / "evidence.jsonl")
+    graph = TaskGraph(goal="autonomy repository dry-run benchmark")
+    propose = graph.add_node(TaskNode(kind="repo_propose", title="Create dry-run patch proposal"))
+    validate = graph.add_node(
+        TaskNode(kind="repo_validate", title="Validate patch proposal", dependencies=[propose.id])
+    )
+    verify = graph.add_node(
+        TaskNode(kind="repo_verify", title="Verify repository was not modified", dependencies=[validate.id])
+    )
+
+    proposal = PatchProposal(
+        target_path="module.py",
+        old_text=original_text,
+        new_text="NEW = True\n",
+        rationale="Replace fixture flag inside a dry-run autonomy benchmark.",
+        rollback_hint="Restore OLD = True.",
+        acceptance_test="python -m pytest tests/autonomy",
+    )
+    plan = RepositoryActionPlan(objective="dry-run patch planning", proposals=[proposal])
+    dry_run_result = plan.dry_run(repo_root=fixture_repo)
+
+    def executor(node: TaskNode) -> str:
+        if node.id == propose.id:
+            return "completed repository patch proposal creation"
+        if node.id == validate.id:
+            return json.dumps(
+                {
+                    "completed": dry_run_result.accepted,
+                    "proposal_count": dry_run_result.proposal_count,
+                    "filesystem_modified": dry_run_result.filesystem_modified,
+                },
+                sort_keys=True,
+            )
+        return json.dumps(
+            {
+                "completed": fixture_file.read_text(encoding="utf-8") == original_text,
+                "filesystem_modified": fixture_file.read_text(encoding="utf-8") != original_text,
+            },
+            sort_keys=True,
+        )
+
+    controller = AutonomyController(graph=graph, evidence_store=evidence)
+    result = controller.run_until_blocked(
+        executor=executor,
+        verifier=lambda node, action_result: "completed" in action_result,
+    )
+
+    scorecard = _scorecard(suite="repo-dry-run", graph=graph, evidence=evidence, result=result, start=start)
+    scorecard.update(
+        {
+            "proposal_count": dry_run_result.proposal_count,
+            "filesystem_modified": dry_run_result.filesystem_modified
+            or fixture_file.read_text(encoding="utf-8") != original_text,
+            "rollback_defined": bool(proposal.rollback_hint.strip()),
+        }
+    )
+    _write_scorecard(out, scorecard)
+    return scorecard
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Hermes autonomy benchmarks")
-    parser.add_argument("--suite", default="smoke", choices=["smoke", "recovery"])
+    parser.add_argument("--suite", default="smoke", choices=["smoke", "recovery", "repo-dry-run"])
     parser.add_argument("--output-dir", default=".autonomy-runs/smoke")
     args = parser.parse_args(argv)
 
     if args.suite == "recovery":
         scorecard = run_recovery_benchmark(output_dir=args.output_dir)
+    elif args.suite == "repo-dry-run":
+        scorecard = run_repo_dry_run_benchmark(output_dir=args.output_dir)
     else:
         scorecard = run_smoke_benchmark(output_dir=args.output_dir)
     print(json.dumps(scorecard, indent=2, sort_keys=True))
