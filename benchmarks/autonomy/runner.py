@@ -3,12 +3,48 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from agent.autonomy.controller import AutonomyController
+from agent.autonomy.controller import AutonomyController, AutonomyRunResult, RetryPolicy
 from agent.autonomy.evidence import EvidenceStore
 from agent.autonomy.task_graph import TaskGraph, TaskNode
+
+
+def _scorecard(
+    *,
+    suite: str,
+    graph: TaskGraph,
+    evidence: EvidenceStore,
+    result: AutonomyRunResult,
+    start: float,
+) -> dict[str, Any]:
+    evidence_ids = [evidence_id for node in graph.nodes.values() for evidence_id in node.evidence_ids]
+    failure_types = Counter(failure.failure_type.value for failure in result.failures)
+    return {
+        "suite": suite,
+        "completed": result.completed,
+        "tasks_total": len(graph.nodes),
+        "tasks_verified": result.verified_nodes,
+        "tasks_failed": result.failed_nodes,
+        "tasks_retried": result.retried_nodes,
+        "failure_count": result.failure_count,
+        "failure_types": dict(sorted(failure_types.items())),
+        "evidence_records": len(evidence_ids),
+        "evidence_coverage": evidence.coverage_for(evidence_ids),
+        "autonomy_level_observed": 4 if result.completed else 2,
+        "duration_seconds": round(time.monotonic() - start, 6),
+    }
+
+
+def _write_scorecard(output_dir: str | Path, scorecard: dict[str, Any]) -> None:
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "scorecard.json").write_text(
+        json.dumps(scorecard, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
 
 
 def run_smoke_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
@@ -34,32 +70,57 @@ def run_smoke_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
         verifier=lambda node, action_result: "completed" in action_result and node.kind in {"inspect", "verify"},
     )
 
-    evidence_ids = [evidence_id for node in graph.nodes.values() for evidence_id in node.evidence_ids]
-    scorecard: dict[str, Any] = {
-        "suite": "smoke",
-        "completed": result.completed,
-        "tasks_total": len(graph.nodes),
-        "tasks_verified": result.verified_nodes,
-        "tasks_failed": result.failed_nodes,
-        "evidence_records": len(evidence_ids),
-        "evidence_coverage": evidence.coverage_for(evidence_ids),
-        "autonomy_level_observed": 4 if result.completed else 2,
-        "duration_seconds": round(time.monotonic() - start, 6),
-    }
-    (out / "scorecard.json").write_text(
-        json.dumps(scorecard, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+    scorecard = _scorecard(suite="smoke", graph=graph, evidence=evidence, result=result, start=start)
+    _write_scorecard(out, scorecard)
+    return scorecard
+
+
+def run_recovery_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
+    """Run a deterministic closed-loop recovery benchmark.
+
+    The first action deliberately fails verifier review, then succeeds on retry.
+    This gives the autonomy lab a model-free regression target for diagnosis,
+    bounded retry, evidence capture, and scorecard failure typing.
+    """
+
+    start = time.monotonic()
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    evidence = EvidenceStore(out / "evidence.jsonl")
+    graph = TaskGraph(goal="autonomy recovery benchmark")
+    repair = graph.add_node(TaskNode(kind="repair", title="Repair rejected fixture result"))
+    graph.add_node(TaskNode(kind="verify", title="Verify recovered fixture", dependencies=[repair.id]))
+    attempts: dict[str, int] = {}
+
+    def executor(node: TaskNode) -> str:
+        attempts[node.id] = attempts.get(node.id, 0) + 1
+        if node.kind == "repair" and attempts[node.id] == 1:
+            return "incomplete fixture result"
+        return f"completed recovery benchmark action: {node.kind}:{node.title}"
+
+    controller = AutonomyController(graph=graph, evidence_store=evidence)
+    result = controller.run_until_blocked(
+        executor=executor,
+        verifier=lambda node, action_result: "completed" in action_result,
+        retry_policy=RetryPolicy(max_attempts_per_node=2),
     )
+
+    scorecard = _scorecard(suite="recovery", graph=graph, evidence=evidence, result=result, start=start)
+    _write_scorecard(out, scorecard)
     return scorecard
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Hermes autonomy benchmarks")
-    parser.add_argument("--suite", default="smoke", choices=["smoke"])
+    parser.add_argument("--suite", default="smoke", choices=["smoke", "recovery"])
     parser.add_argument("--output-dir", default=".autonomy-runs/smoke")
     args = parser.parse_args(argv)
 
-    scorecard = run_smoke_benchmark(output_dir=args.output_dir)
+    if args.suite == "recovery":
+        scorecard = run_recovery_benchmark(output_dir=args.output_dir)
+    else:
+        scorecard = run_smoke_benchmark(output_dir=args.output_dir)
     print(json.dumps(scorecard, indent=2, sort_keys=True))
     return 0 if scorecard["completed"] else 1
 

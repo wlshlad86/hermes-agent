@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Iterable
 
+from agent.autonomy.diagnostics import FailureRecord
+
 
 class NodeStatus(str, Enum):
     """Lifecycle state for a bounded-autonomy task node."""
@@ -28,6 +30,8 @@ class TaskNode:
     evidence_ids: list[str] = field(default_factory=list)
     result: str | None = None
     error: str | None = None
+    attempts: int = 0
+    last_failure: FailureRecord | None = None
 
 
 @dataclass(slots=True)
@@ -73,6 +77,7 @@ class TaskGraph:
             raise ValueError(f"node {node_id} cannot run from status {node.status.value}")
         if not self._dependencies_verified(node):
             raise ValueError(f"node {node_id} has unverified dependencies")
+        node.attempts += 1
         node.status = NodeStatus.RUNNING
         return node
 
@@ -89,11 +94,30 @@ class TaskGraph:
         node.error = None
         return node
 
-    def mark_failed(self, node_id: str, error: str) -> TaskNode:
+    def mark_failed(self, node_id: str, error: str, failure: FailureRecord | None = None) -> TaskNode:
         node = self.get(node_id)
         node.status = NodeStatus.FAILED
         node.error = error
+        node.last_failure = failure
         return node
+
+    def mark_pending_for_retry(self, node_id: str, failure: FailureRecord) -> TaskNode:
+        node = self.get(node_id)
+        if node.status is not NodeStatus.RUNNING:
+            raise ValueError(f"node {node_id} cannot retry from status {node.status.value}")
+        node.status = NodeStatus.PENDING
+        node.error = failure.message
+        node.last_failure = failure
+        return node
+
+    def block_dependents_of(self, node_id: str) -> list[TaskNode]:
+        blocked: list[TaskNode] = []
+        for node in self.nodes.values():
+            if node.status is NodeStatus.PENDING and node_id in node.dependencies:
+                node.status = NodeStatus.BLOCKED
+                node.error = f"dependency failed: {node_id}"
+                blocked.append(node)
+        return blocked
 
     def completed(self) -> bool:
         return bool(self.nodes) and all(
