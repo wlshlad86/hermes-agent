@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -9,16 +10,22 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from agent.autonomy.controller import AutonomyController, AutonomyRunResult, RetryPolicy
 from agent.autonomy.evidence import EvidenceStore
+from agent.autonomy.llm_patch_adapter import (
+    LivePatchProvider,
+    PatchProposalRequest,
+    propose_patch_plan_with_model,
+    resolve_live_patch_provider,
+)
 from agent.autonomy.repository import (
     PatchProposal,
     RepositoryActionPlan,
     apply_action_plan_on_disposable_branch,
 )
-from agent.autonomy.self_correction import FailureDiagnosis, run_self_correction_loop
+from agent.autonomy.self_correction import FailureCategory, FailureDiagnosis, run_self_correction_loop
 from agent.autonomy.task_graph import TaskGraph, TaskNode
 
 
@@ -372,6 +379,10 @@ def run_real_repo_repair_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     fixture_repo = out / "fixture-real-repo-repair"
+    if fixture_repo.exists():
+        shutil.rmtree(fixture_repo)
+    for stale_file in (out / "evidence.jsonl", out / "scorecard.json", out / "final.diff"):
+        stale_file.unlink(missing_ok=True)
     fixture_repo.mkdir(parents=True, exist_ok=True)
     _run_fixture_git(fixture_repo, "init", "-b", "main")
     _run_fixture_git(fixture_repo, "config", "user.name", "Hermes Benchmark")
@@ -381,7 +392,7 @@ def run_real_repo_repair_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
     _run_fixture_git(fixture_repo, "commit", "-m", "initial broken calculator fixture")
 
     evidence = EvidenceStore(out / "evidence.jsonl")
-    acceptance_command = f"{sys.executable} -m pytest -q tests"
+    acceptance_command = f"{sys.executable} -B scripts/acceptance.py"
     initial_acceptance = _run_fixture_command(fixture_repo, acceptance_command)
     initial_output = initial_acceptance.stdout + initial_acceptance.stderr
     initial_evidence = evidence.capture_text(
@@ -426,7 +437,7 @@ def run_real_repo_repair_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
 
     def repair_strategy(diagnosis: FailureDiagnosis, attempt: int) -> RepositoryActionPlan | None:
         diagnoses.append(diagnosis)
-        if attempt == 1 and diagnosis.recoverable:
+        if attempt == 1 and diagnosis.recoverable and diagnosis.category == FailureCategory.ASSERTION_FAILURE:
             return repair_plan
         return None
 
@@ -449,17 +460,25 @@ def run_real_repo_repair_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
         action_id="final-acceptance",
     )
     evidence_ids = [initial_evidence.id, *result.evidence_ids, final_evidence.id]
+    first_attempt = result.attempts[0] if result.attempts else None
+    final_attempt = result.attempts[-1] if result.attempts else None
+    failed_branch_deleted = not _run_fixture_git(
+        fixture_repo, "branch", "--list", "autonomy-lab/benchmark-real-repo-repair"
+    )
+    final_diff_path = out / "final.diff"
+    if result.final_diff:
+        final_diff_path.write_text(result.final_diff, encoding="utf-8")
 
     ruff_checked = False
     ruff_exit_code: int | None = None
     ruff_path = shutil.which("ruff") or str(Path(sys.executable).with_name("ruff"))
     if Path(ruff_path).exists() or shutil.which(ruff_path):
-        ruff_completed = _run_fixture_command(fixture_repo, f"{ruff_path} check calculator tests")
+        ruff_completed = _run_fixture_command(fixture_repo, f"{ruff_path} check calculator tests scripts")
         ruff_checked = True
         ruff_exit_code = ruff_completed.returncode
         ruff_evidence = evidence.capture_text(
             source_type="ruff_check",
-            uri="ruff check calculator tests",
+            uri="ruff check calculator tests scripts",
             text=ruff_completed.stdout + ruff_completed.stderr,
             actor="real-repo-repair-benchmark",
             action_id="ruff-check",
@@ -467,30 +486,279 @@ def run_real_repo_repair_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
         evidence_ids.append(ruff_evidence.id)
 
     failure_types = Counter(diagnosis.category.value for diagnosis in diagnoses)
+    completed = (
+        result.completed
+        and initial_acceptance.returncode != 0
+        and first_attempt is not None
+        and not first_attempt.passed
+        and first_attempt.rolled_back
+        and first_attempt.diagnosis.category == FailureCategory.ASSERTION_FAILURE
+        and failed_branch_deleted
+        and final_attempt is not None
+        and final_attempt.acceptance_exit_code == 0
+        and final_acceptance.returncode == 0
+        and (ruff_exit_code in {0, None})
+        and bool(result.final_diff)
+        and evidence.coverage_for(evidence_ids) == 1.0
+    )
     scorecard = {
         "suite": "real-repo-repair",
-        "completed": result.completed and final_acceptance.returncode == 0 and (ruff_exit_code in {0, None}),
+        "completed": completed,
         "tasks_total": 7,
-        "tasks_verified": 7 if result.completed and final_acceptance.returncode == 0 and (ruff_exit_code in {0, None}) else 0,
-        "tasks_failed": 0 if result.completed and final_acceptance.returncode == 0 and (ruff_exit_code in {0, None}) else 1,
+        "tasks_verified": 7 if completed else 0,
+        "tasks_failed": 0 if completed else 1,
         "tasks_retried": max(0, len(result.attempts) - 1),
         "failure_count": len(diagnoses),
         "failure_types": dict(sorted(failure_types.items())),
         "evidence_records": len(evidence_ids),
         "evidence_coverage": evidence.coverage_for(evidence_ids),
-        "autonomy_level_observed": result.autonomy_level_observed,
+        "autonomy_level_observed": result.autonomy_level_observed if completed else 2,
         "duration_seconds": round(time.monotonic() - start, 6),
         "initial_acceptance_exit_code": initial_acceptance.returncode,
         "final_acceptance_exit_code": final_acceptance.returncode,
         "initial_test_failed": initial_acceptance.returncode != 0,
-        "initial_bad_patch_failed": bool(result.attempts) and not result.attempts[0].passed,
-        "repair_success_rate": 1.0 if diagnoses and result.completed and final_acceptance.returncode == 0 else 0.0,
+        "initial_bad_patch_failed": first_attempt is not None and not first_attempt.passed,
+        "bad_patch_acceptance_exit_code": None if first_attempt is None else first_attempt.acceptance_exit_code,
+        "bad_patch_rolled_back": first_attempt is not None and first_attempt.rolled_back,
+        "diagnosis_category": None if first_attempt is None else first_attempt.diagnosis.category.value,
+        "diagnosis_from_pytest_output": (
+            first_attempt is not None
+            and first_attempt.diagnosis.category == FailureCategory.ASSERTION_FAILURE
+            and (
+                "short test summary" in first_attempt.diagnosis.summary.lower()
+                or "tests/" in first_attempt.diagnosis.summary.lower()
+            )
+        ),
+        "repair_success_rate": 1.0 if diagnoses and completed else 0.0,
+        "rollback_verified": first_attempt is not None and first_attempt.rolled_back and failed_branch_deleted,
         "rolled_back": result.rolled_back,
         "attempts": len(result.attempts),
         "final_branch": result.final_branch,
         "final_diff": result.final_diff or "",
+        "final_diff_path": str(final_diff_path) if final_diff_path.exists() else None,
+        "final_diff_retained": bool(result.final_diff) and final_diff_path.exists(),
         "ruff_checked": ruff_checked,
+        "ruff_acceptance_checked": ruff_checked,
         "ruff_exit_code": ruff_exit_code,
+    }
+    _write_scorecard(out, scorecard)
+    return scorecard
+
+
+def run_llm_patch_adapter_benchmark(
+    *,
+    output_dir: str | Path,
+    live_provider: LivePatchProvider | None = None,
+    live_env: Mapping[str, str] | None = None,
+    live_config: Mapping[str, Any] | None = None,
+    retain_raw_response: bool = False,
+) -> dict[str, Any]:
+    """Run M7.6 fake-model PatchProposal adapter benchmark.
+
+    The model adapter only parses JSON and runs dry-run validation. Mutation is
+    still delegated to the existing disposable-branch self-correction loop.
+    """
+
+    start = time.monotonic()
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    fixture_repo = out / "fixture-llm-patch-adapter"
+    if fixture_repo.exists():
+        shutil.rmtree(fixture_repo)
+    for stale_file in (out / "evidence.jsonl", out / "scorecard.json", out / "final.diff"):
+        stale_file.unlink(missing_ok=True)
+    fixture_repo.mkdir(parents=True, exist_ok=True)
+    _run_fixture_git(fixture_repo, "init", "-b", "main")
+    _run_fixture_git(fixture_repo, "config", "user.name", "Hermes Benchmark")
+    _run_fixture_git(fixture_repo, "config", "user.email", "hermes-benchmark@local.invalid")
+    _write_real_repo_fixture(fixture_repo)
+    _run_fixture_git(fixture_repo, "add", ".")
+    _run_fixture_git(fixture_repo, "commit", "-m", "initial broken calculator fixture")
+
+    evidence = EvidenceStore(out / "evidence.jsonl")
+    acceptance_command = f"{sys.executable} -B scripts/acceptance.py"
+    initial_acceptance = _run_fixture_command(fixture_repo, acceptance_command)
+    initial_output = initial_acceptance.stdout + initial_acceptance.stderr
+    initial_evidence = evidence.capture_text(
+        source_type="initial_acceptance_test",
+        uri=acceptance_command,
+        text=initial_output,
+        actor="llm-patch-adapter-benchmark",
+        action_id="initial-acceptance",
+    )
+
+    original_core = """def add(a: int, b: int) -> int:\n    \"\"\"Return the sum of two integers.\"\"\"\n    return a - b\n\n\ndef multiply(a: int, b: int) -> int:\n    \"\"\"Return the product of two integers.\"\"\"\n    return a * b\n"""
+    bad_patch_core = """def add(a: int, b: int) -> int:\n    \"\"\"Return the sum of two integers.\"\"\"\n    return a + b + 1\n\n\ndef multiply(a: int, b: int) -> int:\n    \"\"\"Return the product of two integers.\"\"\"\n    return a * b\n"""
+    repaired_core = """def add(a: int, b: int) -> int:\n    \"\"\"Return the sum of two integers.\"\"\"\n    return a + b\n\n\ndef multiply(a: int, b: int) -> int:\n    \"\"\"Return the product of two integers.\"\"\"\n    return a * b\n"""
+
+    def fake_model(request: PatchProposalRequest) -> str:
+        return json.dumps(
+            {
+                "target_path": "calculator/core.py",
+                "old_text": original_core,
+                "new_text": repaired_core,
+                "rationale": (
+                    "The pytest failure shows calculator.add returns subtraction; "
+                    "replace the add implementation with integer addition."
+                ),
+                "rollback_hint": "Restore calculator/core.py from main branch.",
+                "acceptance_test": request.acceptance_test,
+            },
+            sort_keys=True,
+        )
+
+    default_fake_provider_response = json.dumps(
+        {
+            "target_path": "calculator/core.py",
+            "old_text": original_core,
+            "new_text": repaired_core,
+            "rationale": (
+                "The pytest failure shows calculator.add returns subtraction; "
+                "replace the add implementation with integer addition."
+            ),
+            "rollback_hint": "Restore calculator/core.py from main branch.",
+            "acceptance_test": acceptance_command,
+        },
+        sort_keys=True,
+    )
+    live_resolution = resolve_live_patch_provider(
+        config=live_config,
+        env=live_env,
+        fake_provider_response=default_fake_provider_response,
+        fake_registry={"fake": live_provider} if live_provider is not None else None,
+    )
+    live_enabled = live_resolution.enabled
+    live_model_callable = live_resolution.callable
+    model_callable = live_model_callable or fake_model
+    model_source = "live-provider" if live_model_callable is not None else "fake-model"
+
+    adapter_result = propose_patch_plan_with_model(
+        objective="repair calculator.add from pytest failure output",
+        pytest_failure_output=initial_output,
+        file_snippets={"calculator/core.py": original_core},
+        acceptance_test=acceptance_command,
+        model_callable=model_callable,
+        repo_root=fixture_repo,
+        retain_raw_response=retain_raw_response,
+    )
+    adapter_evidence = evidence.capture_text(
+        source_type="model_patch_proposal_json",
+        uri=f"{model_source}:patch-proposal",
+        text=adapter_result.raw_model_response,
+        actor="llm-patch-adapter-benchmark",
+        action_id="fake-model-proposal",
+    )
+
+    failing_plan = RepositoryActionPlan(
+        objective="repair calculator.add with an intentionally imperfect first patch",
+        proposals=[
+            PatchProposal(
+                target_path="calculator/core.py",
+                old_text=original_core,
+                new_text=bad_patch_core,
+                rationale="Exercise failed pytest repair before model-authored retry.",
+                rollback_hint="Restore calculator/core.py from main branch.",
+                acceptance_test=acceptance_command,
+            )
+        ],
+    )
+    diagnoses: list[FailureDiagnosis] = []
+
+    def repair_strategy(diagnosis: FailureDiagnosis, attempt: int) -> RepositoryActionPlan | None:
+        diagnoses.append(diagnosis)
+        if attempt == 1 and diagnosis.recoverable and adapter_result.dry_run_accepted:
+            return adapter_result.plan
+        return None
+
+    result = run_self_correction_loop(
+        failing_plan,
+        repo_root=fixture_repo,
+        branch_name="autonomy-lab/benchmark-llm-patch-adapter",
+        evidence_store=evidence,
+        repair_strategy=repair_strategy,
+        max_attempts=3,
+    )
+
+    final_acceptance = _run_fixture_command(fixture_repo, acceptance_command)
+    final_evidence = evidence.capture_text(
+        source_type="final_acceptance_test",
+        uri=acceptance_command,
+        text=final_acceptance.stdout + final_acceptance.stderr,
+        actor="llm-patch-adapter-benchmark",
+        action_id="final-acceptance",
+    )
+    final_diff_path = out / "final.diff"
+    if result.final_diff:
+        final_diff_path.write_text(result.final_diff, encoding="utf-8")
+
+    evidence_ids = [initial_evidence.id, adapter_evidence.id, *result.evidence_ids, final_evidence.id]
+    first_attempt = result.attempts[0] if result.attempts else None
+    final_attempt = result.attempts[-1] if result.attempts else None
+    completed = (
+        adapter_result.parse_success
+        and adapter_result.dry_run_accepted
+        and not adapter_result.filesystem_modified
+        and result.completed
+        and first_attempt is not None
+        and not first_attempt.passed
+        and first_attempt.rolled_back
+        and final_attempt is not None
+        and final_attempt.acceptance_exit_code == 0
+        and final_acceptance.returncode == 0
+        and bool(result.final_diff)
+        and final_diff_path.exists()
+        and evidence.coverage_for(evidence_ids) == 1.0
+    )
+
+    scorecard = {
+        "suite": "llm-patch-adapter",
+        "completed": completed,
+        "dry_run_accepted": adapter_result.dry_run_accepted,
+        "proposal_count": adapter_result.proposal_count,
+        "adapter_filesystem_modified": adapter_result.filesystem_modified,
+        "model_authored_repair_passed": result.completed and final_acceptance.returncode == 0,
+        "retry_count": max(0, len(result.attempts) - 1),
+        "evidence_coverage": evidence.coverage_for(evidence_ids),
+        "final_branch": result.final_branch,
+        "final_diff_retained": bool(result.final_diff) and final_diff_path.exists(),
+        "final_diff": result.final_diff or "",
+        "validation_reasons": adapter_result.validation_reasons,
+        "adapter_prompt_template_version": adapter_result.metadata.prompt_template_version,
+        "adapter_prompt_hash": adapter_result.metadata.prompt_hash,
+        "adapter_response_hash": adapter_result.metadata.response_hash,
+        "adapter_request_hash": adapter_result.metadata.request_hash,
+        "adapter_snippet_paths": adapter_result.metadata.snippet_paths,
+        "adapter_snippet_hashes": adapter_result.metadata.snippet_hashes,
+        "adapter_pytest_output_hash": adapter_result.metadata.pytest_output_hash,
+        "adapter_redaction_count": adapter_result.metadata.redaction_count,
+        "adapter_omitted_paths": adapter_result.metadata.omitted_paths,
+        "adapter_attempt_count": adapter_result.metadata.attempt_count,
+        "adapter_schema_repair_attempts": adapter_result.metadata.schema_repair_attempts,
+        "live_enabled": live_enabled,
+        "live_provider_invoked": live_model_callable is not None,
+        "live_provider_configured": live_resolution.provider_configured,
+        "live_provider_name": live_resolution.provider_name,
+        "live_provider_refused_reason": live_resolution.refused_reason,
+        "credential_accessed": live_resolution.credential_accessed,
+        "credential_source_name": live_resolution.credential_source_name,
+        "provider_timeout_seconds": live_resolution.provider_timeout_seconds,
+        "provider_retry_budget": live_resolution.provider_retry_budget,
+        "provider_retry_count": adapter_result.metadata.retry_count,
+        "provider_latency_ms": adapter_result.metadata.latency_ms,
+        "provider_model": adapter_result.metadata.provider_model,
+        "provider_prompt_tokens": adapter_result.metadata.prompt_tokens,
+        "provider_completion_tokens": adapter_result.metadata.completion_tokens,
+        "provider_total_tokens": adapter_result.metadata.total_tokens,
+        "provider_estimated_cost_usd": adapter_result.metadata.estimated_cost_usd,
+        "raw_response_retained": adapter_result.metadata.raw_response_retained,
+        "model_source": model_source,
+        "parse_success": adapter_result.parse_success,
+        "initial_acceptance_exit_code": initial_acceptance.returncode,
+        "final_acceptance_exit_code": final_acceptance.returncode,
+        "failure_types": dict(sorted(Counter(diagnosis.category.value for diagnosis in diagnoses).items())),
+        "evidence_records": len(evidence_ids),
+        "autonomy_level_observed": 4 if completed else 2,
+        "duration_seconds": round(time.monotonic() - start, 6),
     }
     _write_scorecard(out, scorecard)
     return scorecard
@@ -499,6 +767,7 @@ def run_real_repo_repair_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
 def _write_real_repo_fixture(repo: Path) -> None:
     (repo / "calculator").mkdir(parents=True, exist_ok=True)
     (repo / "tests").mkdir(parents=True, exist_ok=True)
+    (repo / "scripts").mkdir(parents=True, exist_ok=True)
     (repo / "calculator" / "__init__.py").write_text(
         "from calculator.core import add, multiply\n\n__all__ = ['add', 'multiply']\n",
         encoding="utf-8",
@@ -509,6 +778,34 @@ def _write_real_repo_fixture(repo: Path) -> None:
     )
     (repo / "tests" / "test_core.py").write_text(
         """from calculator import add, multiply\n\n\ndef test_adds_positive_numbers():\n    assert add(2, 3) == 5\n\n\ndef test_adds_negative_numbers():\n    assert add(-2, -3) == -5\n\n\ndef test_multiplies_numbers():\n    assert multiply(4, 5) == 20\n""",
+        encoding="utf-8",
+    )
+    (repo / "scripts" / "acceptance.py").write_text(
+        "from __future__ import annotations\n\n"
+        "import subprocess\n"
+        "import sys\n\n\n"
+        "def run(command: list[str]) -> int:\n"
+        "    print(\"$ \" + \" \".join(command))\n"
+        "    completed = subprocess.run(command, check=False, text=True, capture_output=True)\n"
+        "    if completed.stdout:\n"
+        "        print(completed.stdout, end=\"\")\n"
+        "    if completed.stderr:\n"
+        "        print(completed.stderr, end=\"\")\n"
+        "    return completed.returncode\n\n\n"
+        "def ruff_available() -> bool:\n"
+        "    probe = subprocess.run(\n"
+        "        [sys.executable, \"-m\", \"ruff\", \"--version\"],\n"
+        "        check=False,\n"
+        "        text=True,\n"
+        "        capture_output=True,\n"
+        "    )\n"
+        "    return probe.returncode == 0\n\n\n"
+        "exit_code = run([sys.executable, \"-B\", \"-m\", \"pytest\", \"-q\", \"-p\", \"no:cacheprovider\", \"tests\"])\n"
+        "if ruff_available():\n"
+        "    exit_code = max(exit_code, run([sys.executable, \"-m\", \"ruff\", \"check\", \"calculator\", \"tests\", \"scripts\"]))\n"
+        "else:\n"
+        "    print(\"ruff unavailable; skipped\")\n"
+        "raise SystemExit(exit_code)\n",
         encoding="utf-8",
     )
 
@@ -539,9 +836,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suite",
         default="smoke",
-        choices=["smoke", "recovery", "repo-dry-run", "repo-apply", "self-correction", "real-repo-repair"],
+        choices=[
+            "smoke",
+            "recovery",
+            "repo-dry-run",
+            "repo-apply",
+            "self-correction",
+            "real-repo-repair",
+            "llm-patch-adapter",
+        ],
     )
     parser.add_argument("--output-dir", default=".autonomy-runs/smoke")
+    parser.add_argument(
+        "--live-provider",
+        default="",
+        help="Opt-in provider name for llm-patch-adapter; still requires HERMES_AUTONOMY_LIVE_PATCH_MODEL=1",
+    )
+    parser.add_argument("--live-provider-model", default="", help="Model name for --live-provider")
+    parser.add_argument("--live-provider-api-key-env", default="", help="Environment variable containing provider API key")
+    parser.add_argument("--live-provider-base-url", default="", help="Optional provider base URL")
+    parser.add_argument("--live-provider-timeout-seconds", type=float, default=0)
+    parser.add_argument("--live-provider-retry-budget", type=int, default=0)
+    parser.add_argument("--live-provider-max-output-tokens", type=int, default=4096)
+    parser.add_argument("--live-provider-prompt-cost-per-1m", type=float, default=0)
+    parser.add_argument("--live-provider-completion-cost-per-1m", type=float, default=0)
+    parser.add_argument("--retain-raw-provider-response", action="store_true")
     args = parser.parse_args(argv)
 
     if args.suite == "recovery":
@@ -554,6 +873,36 @@ def main(argv: list[str] | None = None) -> int:
         scorecard = run_self_correction_benchmark(output_dir=args.output_dir)
     elif args.suite == "real-repo-repair":
         scorecard = run_real_repo_repair_benchmark(output_dir=args.output_dir)
+    elif args.suite == "llm-patch-adapter":
+        live_config: dict[str, Any] | None = None
+        if args.live_provider:
+            live_gate = os.environ.get("HERMES_AUTONOMY_LIVE_PATCH_MODEL", "").strip().lower()
+            if live_gate not in {"1", "true", "yes", "on"}:
+                parser.error("--live-provider requires HERMES_AUTONOMY_LIVE_PATCH_MODEL=1")
+            if not args.live_provider_api_key_env:
+                parser.error("--live-provider-api-key-env is required when --live-provider is set")
+            live_config = {
+                "autonomy": {
+                    "live_patch_adapter_enabled": True,
+                    "live_patch_adapter": {
+                        "provider": args.live_provider,
+                        "model": args.live_provider_model,
+                        "base_url": args.live_provider_base_url,
+                        "timeout_seconds": args.live_provider_timeout_seconds,
+                        "retry_budget": args.live_provider_retry_budget,
+                        "max_output_tokens": args.live_provider_max_output_tokens,
+                        "prompt_token_cost_per_1m": args.live_provider_prompt_cost_per_1m,
+                        "completion_token_cost_per_1m": args.live_provider_completion_cost_per_1m,
+                        "credential_source": {"type": "env", "env_var": args.live_provider_api_key_env},
+                    },
+                }
+            }
+        scorecard = run_llm_patch_adapter_benchmark(
+            output_dir=args.output_dir,
+            live_env=os.environ,
+            live_config=live_config,
+            retain_raw_response=args.retain_raw_provider_response,
+        )
     else:
         scorecard = run_smoke_benchmark(output_dir=args.output_dir)
     print(json.dumps(scorecard, indent=2, sort_keys=True))

@@ -243,7 +243,7 @@ def validate_patch_proposal(proposal: PatchProposal, *, repo_root: str | Path) -
     if not proposal.acceptance_test.strip():
         reasons.append("acceptance_test is required")
 
-    if resolved_target is not None and proposal.old_text:
+    if resolved_target is not None and resolved_target.exists() and resolved_target.is_file() and proposal.old_text:
         try:
             current = resolved_target.read_text(encoding="utf-8")
         except UnicodeDecodeError:
