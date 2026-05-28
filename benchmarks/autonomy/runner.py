@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -357,6 +359,170 @@ def run_self_correction_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
     return scorecard
 
 
+def run_real_repo_repair_benchmark(*, output_dir: str | Path) -> dict[str, Any]:
+    """Run a realistic local Python package repair benchmark.
+
+    The fixture is intentionally still disposable and deterministic, but it uses
+    a real package layout, real pytest tests, git branch mutation, failed pytest
+    output diagnosis, repair retry, final diff retention, and optional ruff
+    verification. This bridges toy string replacement to repo-level coding loops.
+    """
+
+    start = time.monotonic()
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    fixture_repo = out / "fixture-real-repo-repair"
+    fixture_repo.mkdir(parents=True, exist_ok=True)
+    _run_fixture_git(fixture_repo, "init", "-b", "main")
+    _run_fixture_git(fixture_repo, "config", "user.name", "Hermes Benchmark")
+    _run_fixture_git(fixture_repo, "config", "user.email", "hermes-benchmark@local.invalid")
+    _write_real_repo_fixture(fixture_repo)
+    _run_fixture_git(fixture_repo, "add", ".")
+    _run_fixture_git(fixture_repo, "commit", "-m", "initial broken calculator fixture")
+
+    evidence = EvidenceStore(out / "evidence.jsonl")
+    acceptance_command = f"{sys.executable} -m pytest -q tests"
+    initial_acceptance = _run_fixture_command(fixture_repo, acceptance_command)
+    initial_output = initial_acceptance.stdout + initial_acceptance.stderr
+    initial_evidence = evidence.capture_text(
+        source_type="initial_acceptance_test",
+        uri=acceptance_command,
+        text=initial_output,
+        actor="real-repo-repair-benchmark",
+        action_id="initial-acceptance",
+    )
+
+    original_core = """def add(a: int, b: int) -> int:\n    \"\"\"Return the sum of two integers.\"\"\"\n    return a - b\n\n\ndef multiply(a: int, b: int) -> int:\n    \"\"\"Return the product of two integers.\"\"\"\n    return a * b\n"""
+    bad_patch_core = """def add(a: int, b: int) -> int:\n    \"\"\"Return the sum of two integers.\"\"\"\n    return a + b + 1\n\n\ndef multiply(a: int, b: int) -> int:\n    \"\"\"Return the product of two integers.\"\"\"\n    return a * b\n"""
+    repaired_core = """def add(a: int, b: int) -> int:\n    \"\"\"Return the sum of two integers.\"\"\"\n    return a + b\n\n\ndef multiply(a: int, b: int) -> int:\n    \"\"\"Return the product of two integers.\"\"\"\n    return a * b\n"""
+
+    failing_plan = RepositoryActionPlan(
+        objective="repair calculator.add with an intentionally imperfect first patch",
+        proposals=[
+            PatchProposal(
+                target_path="calculator/core.py",
+                old_text=original_core,
+                new_text=bad_patch_core,
+                rationale="Exercise realistic failed pytest repair on a Python package fixture.",
+                rollback_hint="Restore calculator/core.py from main branch.",
+                acceptance_test=acceptance_command,
+            )
+        ],
+    )
+    repair_plan = RepositoryActionPlan(
+        objective="repair calculator.add correctly after pytest diagnosis",
+        proposals=[
+            PatchProposal(
+                target_path="calculator/core.py",
+                old_text=original_core,
+                new_text=repaired_core,
+                rationale="Fix calculator.add so package tests pass.",
+                rollback_hint="Restore calculator/core.py from main branch.",
+                acceptance_test=acceptance_command,
+            )
+        ],
+    )
+    diagnoses: list[FailureDiagnosis] = []
+
+    def repair_strategy(diagnosis: FailureDiagnosis, attempt: int) -> RepositoryActionPlan | None:
+        diagnoses.append(diagnosis)
+        if attempt == 1 and diagnosis.recoverable:
+            return repair_plan
+        return None
+
+    result = run_self_correction_loop(
+        failing_plan,
+        repo_root=fixture_repo,
+        branch_name="autonomy-lab/benchmark-real-repo-repair",
+        evidence_store=evidence,
+        repair_strategy=repair_strategy,
+        max_attempts=3,
+    )
+
+    final_acceptance = _run_fixture_command(fixture_repo, acceptance_command)
+    final_output = final_acceptance.stdout + final_acceptance.stderr
+    final_evidence = evidence.capture_text(
+        source_type="final_acceptance_test",
+        uri=acceptance_command,
+        text=final_output,
+        actor="real-repo-repair-benchmark",
+        action_id="final-acceptance",
+    )
+    evidence_ids = [initial_evidence.id, *result.evidence_ids, final_evidence.id]
+
+    ruff_checked = False
+    ruff_exit_code: int | None = None
+    ruff_path = shutil.which("ruff") or str(Path(sys.executable).with_name("ruff"))
+    if Path(ruff_path).exists() or shutil.which(ruff_path):
+        ruff_completed = _run_fixture_command(fixture_repo, f"{ruff_path} check calculator tests")
+        ruff_checked = True
+        ruff_exit_code = ruff_completed.returncode
+        ruff_evidence = evidence.capture_text(
+            source_type="ruff_check",
+            uri="ruff check calculator tests",
+            text=ruff_completed.stdout + ruff_completed.stderr,
+            actor="real-repo-repair-benchmark",
+            action_id="ruff-check",
+        )
+        evidence_ids.append(ruff_evidence.id)
+
+    failure_types = Counter(diagnosis.category.value for diagnosis in diagnoses)
+    scorecard = {
+        "suite": "real-repo-repair",
+        "completed": result.completed and final_acceptance.returncode == 0 and (ruff_exit_code in {0, None}),
+        "tasks_total": 7,
+        "tasks_verified": 7 if result.completed and final_acceptance.returncode == 0 and (ruff_exit_code in {0, None}) else 0,
+        "tasks_failed": 0 if result.completed and final_acceptance.returncode == 0 and (ruff_exit_code in {0, None}) else 1,
+        "tasks_retried": max(0, len(result.attempts) - 1),
+        "failure_count": len(diagnoses),
+        "failure_types": dict(sorted(failure_types.items())),
+        "evidence_records": len(evidence_ids),
+        "evidence_coverage": evidence.coverage_for(evidence_ids),
+        "autonomy_level_observed": result.autonomy_level_observed,
+        "duration_seconds": round(time.monotonic() - start, 6),
+        "initial_acceptance_exit_code": initial_acceptance.returncode,
+        "final_acceptance_exit_code": final_acceptance.returncode,
+        "initial_test_failed": initial_acceptance.returncode != 0,
+        "initial_bad_patch_failed": bool(result.attempts) and not result.attempts[0].passed,
+        "repair_success_rate": 1.0 if diagnoses and result.completed and final_acceptance.returncode == 0 else 0.0,
+        "rolled_back": result.rolled_back,
+        "attempts": len(result.attempts),
+        "final_branch": result.final_branch,
+        "final_diff": result.final_diff or "",
+        "ruff_checked": ruff_checked,
+        "ruff_exit_code": ruff_exit_code,
+    }
+    _write_scorecard(out, scorecard)
+    return scorecard
+
+
+def _write_real_repo_fixture(repo: Path) -> None:
+    (repo / "calculator").mkdir(parents=True, exist_ok=True)
+    (repo / "tests").mkdir(parents=True, exist_ok=True)
+    (repo / "calculator" / "__init__.py").write_text(
+        "from calculator.core import add, multiply\n\n__all__ = ['add', 'multiply']\n",
+        encoding="utf-8",
+    )
+    (repo / "calculator" / "core.py").write_text(
+        """def add(a: int, b: int) -> int:\n    \"\"\"Return the sum of two integers.\"\"\"\n    return a - b\n\n\ndef multiply(a: int, b: int) -> int:\n    \"\"\"Return the product of two integers.\"\"\"\n    return a * b\n""",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_core.py").write_text(
+        """from calculator import add, multiply\n\n\ndef test_adds_positive_numbers():\n    assert add(2, 3) == 5\n\n\ndef test_adds_negative_numbers():\n    assert add(-2, -3) == -5\n\n\ndef test_multiplies_numbers():\n    assert multiply(4, 5) == 20\n""",
+        encoding="utf-8",
+    )
+
+
+def _run_fixture_command(repo: Path, command: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        shlex.split(command),
+        cwd=repo,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+
 def _run_fixture_git(repo: Path, *args: str) -> str:
     completed = subprocess.run(
         ["git", *args],
@@ -373,7 +539,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suite",
         default="smoke",
-        choices=["smoke", "recovery", "repo-dry-run", "repo-apply", "self-correction"],
+        choices=["smoke", "recovery", "repo-dry-run", "repo-apply", "self-correction", "real-repo-repair"],
     )
     parser.add_argument("--output-dir", default=".autonomy-runs/smoke")
     args = parser.parse_args(argv)
@@ -386,6 +552,8 @@ def main(argv: list[str] | None = None) -> int:
         scorecard = run_repo_apply_benchmark(output_dir=args.output_dir)
     elif args.suite == "self-correction":
         scorecard = run_self_correction_benchmark(output_dir=args.output_dir)
+    elif args.suite == "real-repo-repair":
+        scorecard = run_real_repo_repair_benchmark(output_dir=args.output_dir)
     else:
         scorecard = run_smoke_benchmark(output_dir=args.output_dir)
     print(json.dumps(scorecard, indent=2, sort_keys=True))
