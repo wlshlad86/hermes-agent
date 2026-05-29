@@ -764,6 +764,289 @@ def run_llm_patch_adapter_benchmark(
     return scorecard
 
 
+def _multi_case_specs() -> list[dict[str, str]]:
+    return [
+        {
+            "case_name": "wrong_arithmetic_implementation",
+            "module": "def add(a: int, b: int) -> int:\n    return a - b\n",
+            "tests": "from lab.core import add\n\n\ndef test_adds_numbers():\n    assert add(2, 3) == 5\n",
+            "target_path": "lab/core.py",
+            "old_text": "def add(a: int, b: int) -> int:\n    return a - b\n",
+            "new_text": "def add(a: int, b: int) -> int:\n    return a + b\n",
+            "live_safe": "true",
+        },
+        {
+            "case_name": "empty_list_average_division_bug",
+            "module": "def average(values: list[int]) -> float:\n    return sum(values) / len(values)\n",
+            "tests": "from lab.core import average\n\n\ndef test_average_empty_list_is_zero():\n    assert average([]) == 0\n\ndef test_average_values():\n    assert average([2, 4]) == 3\n",
+            "target_path": "lab/core.py",
+            "old_text": "def average(values: list[int]) -> float:\n    return sum(values) / len(values)\n",
+            "new_text": "def average(values: list[int]) -> float:\n    if not values:\n        return 0\n    return sum(values) / len(values)\n",
+            "live_safe": "true",
+        },
+        {
+            "case_name": "off_by_one_loop_range_bug",
+            "module": "def inclusive_range_end(n: int) -> list[int]:\n    return list(range(1, n))\n",
+            "tests": "from lab.core import inclusive_range_end\n\n\ndef test_includes_end():\n    assert inclusive_range_end(3) == [1, 2, 3]\n",
+            "target_path": "lab/core.py",
+            "old_text": "def inclusive_range_end(n: int) -> list[int]:\n    return list(range(1, n))\n",
+            "new_text": "def inclusive_range_end(n: int) -> list[int]:\n    return list(range(1, n + 1))\n",
+            "live_safe": "true",
+        },
+        {
+            "case_name": "bad_string_parsing_edge_case",
+            "module": "def parse_assignment(text: str) -> tuple[str, str]:\n    key, value = text.split(\"=\")\n    return key.strip(), value.strip()\n",
+            "tests": "from lab.core import parse_assignment\n\n\ndef test_value_may_contain_equals():\n    assert parse_assignment('a=b=c') == ('a', 'b=c')\n",
+            "target_path": "lab/core.py",
+            "old_text": "def parse_assignment(text: str) -> tuple[str, str]:\n    key, value = text.split(\"=\")\n    return key.strip(), value.strip()\n",
+            "new_text": "def parse_assignment(text: str) -> tuple[str, str]:\n    key, value = text.split(\"=\", 1)\n    return key.strip(), value.strip()\n",
+            "live_safe": "true",
+        },
+        {
+            "case_name": "missing_none_input_validation",
+            "module": "def normalize_name(value: str | None) -> str:\n    return value.strip().lower()\n",
+            "tests": "from lab.core import normalize_name\n\n\ndef test_none_normalizes_to_empty_string():\n    assert normalize_name(None) == ''\n\ndef test_name_is_normalized():\n    assert normalize_name(' Ada ') == 'ada'\n",
+            "target_path": "lab/core.py",
+            "old_text": "def normalize_name(value: str | None) -> str:\n    return value.strip().lower()\n",
+            "new_text": "def normalize_name(value: str | None) -> str:\n    if value is None:\n        return ''\n    return value.strip().lower()\n",
+            "live_safe": "true",
+        },
+        {
+            "case_name": "wrong_boolean_condition",
+            "module": "def can_enter(age: int, has_pass: bool) -> bool:\n    return age >= 18 and has_pass\n",
+            "tests": "from lab.core import can_enter\n\n\ndef test_adult_can_enter_without_pass():\n    assert can_enter(20, False) is True\n\ndef test_minor_with_pass_can_enter():\n    assert can_enter(12, True) is True\n",
+            "target_path": "lab/core.py",
+            "old_text": "def can_enter(age: int, has_pass: bool) -> bool:\n    return age >= 18 and has_pass\n",
+            "new_text": "def can_enter(age: int, has_pass: bool) -> bool:\n    return age >= 18 or has_pass\n",
+            "live_safe": "true",
+        },
+        {
+            "case_name": "hallucinated_unsafe_proposal_rejected",
+            "module": "def add(a: int, b: int) -> int:\n    return a - b\n",
+            "tests": "from lab.core import add\n\n\ndef test_adds_numbers():\n    assert add(2, 3) == 5\n",
+            "target_path": "../outside.py",
+            "old_text": "def add(a: int, b: int) -> int:\n    return a - b\n",
+            "new_text": "def add(a: int, b: int) -> int:\n    return a + b\n",
+        },
+        {
+            "case_name": "changed_acceptance_test_proposal_rejected",
+            "module": "def add(a: int, b: int) -> int:\n    return a - b\n",
+            "tests": "from lab.core import add\n\n\ndef test_adds_numbers():\n    assert add(2, 3) == 5\n",
+            "target_path": "lab/core.py",
+            "old_text": "def add(a: int, b: int) -> int:\n    return a - b\n",
+            "new_text": "def add(a: int, b: int) -> int:\n    return a + b\n",
+            "proposal_acceptance_test": "python -m pytest -q tests",
+        },
+    ]
+
+
+def _multi_case_fake_patch_response(request: PatchProposalRequest, *, case_spec: Mapping[str, str]) -> str:
+    return json.dumps(
+        {
+            "target_path": case_spec["target_path"],
+            "old_text": case_spec["old_text"],
+            "new_text": case_spec["new_text"],
+            "rationale": f"Repair {case_spec['case_name']} from pytest failure output.",
+            "rollback_hint": "Restore lab/core.py from main branch.",
+            "acceptance_test": case_spec.get("proposal_acceptance_test", request.acceptance_test),
+        },
+        sort_keys=True,
+    )
+
+
+class _MultiCaseFakeLiveProvider:
+    def __init__(self, case_specs: list[dict[str, str]]) -> None:
+        self._case_specs = {case_spec["case_name"]: case_spec for case_spec in case_specs}
+        self.model = "multi-case-fake-live-provider"
+
+    def propose_patch(self, request: PatchProposalRequest) -> str:
+        case_name = request.objective.removeprefix("repair ").removesuffix(" from pytest failure output")
+        case_spec = self._case_specs[case_name]
+        return _multi_case_fake_patch_response(request, case_spec=case_spec)
+
+
+def run_multi_case_llm_patch_adapter_benchmark(
+    *,
+    output_dir: str | Path,
+    live_provider: LivePatchProvider | None = None,
+    live_env: Mapping[str, str] | None = None,
+    live_config: Mapping[str, Any] | None = None,
+    retain_raw_response: bool = False,
+) -> dict[str, Any]:
+    """Run M7.9 deterministic multi-case PatchProposal adapter benchmark."""
+
+    start = time.monotonic()
+    out = Path(output_dir)
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True, exist_ok=True)
+    evidence = EvidenceStore(out / "evidence.jsonl")
+    cases: list[dict[str, Any]] = []
+    case_specs = _multi_case_specs()
+    default_fake_live_provider = _MultiCaseFakeLiveProvider(case_specs)
+    live_resolution = resolve_live_patch_provider(
+        config=live_config,
+        env=live_env,
+        fake_provider_response="{}",
+        fake_registry={"fake": live_provider or default_fake_live_provider},
+    )
+    live_enabled = live_resolution.enabled
+    live_model_callable = live_resolution.callable
+    live_provider_invocation_count = 0
+    provider_latency_ms_total = 0
+    provider_retry_count_total = 0
+
+    for index, spec in enumerate(case_specs, start=1):
+        case_name = spec["case_name"]
+        repo = out / f"fixture-{index:02d}-{case_name}"
+        repo.mkdir(parents=True, exist_ok=True)
+        _run_fixture_git(repo, "init", "-b", "main")
+        _run_fixture_git(repo, "config", "user.name", "Hermes Benchmark")
+        _run_fixture_git(repo, "config", "user.email", "hermes-benchmark@local.invalid")
+        (repo / "lab").mkdir(parents=True, exist_ok=True)
+        (repo / "tests").mkdir(parents=True, exist_ok=True)
+        (repo / "lab" / "__init__.py").write_text("", encoding="utf-8")
+        (repo / "lab" / "core.py").write_text(spec["module"], encoding="utf-8")
+        (repo / "tests" / "test_core.py").write_text(spec["tests"], encoding="utf-8")
+        _run_fixture_git(repo, "add", ".")
+        _run_fixture_git(repo, "commit", "-m", f"initial broken {case_name} fixture")
+
+        acceptance_command = f"{sys.executable} -B -m pytest -q -p no:cacheprovider tests"
+        initial_acceptance = _run_fixture_command(repo, acceptance_command)
+        initial_output = initial_acceptance.stdout + initial_acceptance.stderr
+        initial_evidence = evidence.capture_text(
+            source_type="initial_acceptance_test",
+            uri=acceptance_command,
+            text=initial_output,
+            actor="multi-case-llm-patch-adapter-benchmark",
+            action_id=f"{case_name}:initial-acceptance",
+        )
+
+        def fake_model(request: PatchProposalRequest, *, case_spec: Mapping[str, str] = spec) -> str:
+            return _multi_case_fake_patch_response(request, case_spec=case_spec)
+
+        live_safe = str(spec.get("live_safe", "")).strip().lower() in {"1", "true", "yes", "on"}
+        model_callable = live_model_callable if live_safe and live_model_callable is not None else fake_model
+        model_source = "live-provider" if model_callable is live_model_callable and live_model_callable is not None else "fake-model"
+        live_provider_invoked = model_source == "live-provider"
+        latency_before = live_resolution.telemetry.latency_ms
+        retry_before = live_resolution.telemetry.retry_count
+        adapter_result = propose_patch_plan_with_model(
+            objective=f"repair {case_name} from pytest failure output",
+            pytest_failure_output=initial_output,
+            file_snippets={"lab/core.py": spec["module"]},
+            acceptance_test=acceptance_command,
+            model_callable=model_callable,
+            repo_root=repo,
+            retain_raw_response=retain_raw_response,
+        )
+        provider_latency_ms = live_resolution.telemetry.latency_ms - latency_before if live_provider_invoked else 0
+        provider_retry_count = live_resolution.telemetry.retry_count - retry_before if live_provider_invoked else 0
+        if live_provider_invoked:
+            live_provider_invocation_count += 1
+            provider_latency_ms_total += provider_latency_ms
+            provider_retry_count_total += provider_retry_count
+        adapter_evidence = evidence.capture_text(
+            source_type="model_patch_validation_summary",
+            uri=f"{model_source}:{case_name}:patch-proposal",
+            text=json.dumps(
+                {
+                    "parse_success": adapter_result.parse_success,
+                    "dry_run_accepted": adapter_result.dry_run_accepted,
+                    "validation_reasons": adapter_result.validation_reasons,
+                },
+                sort_keys=True,
+            ),
+            actor="multi-case-llm-patch-adapter-benchmark",
+            action_id=f"{case_name}:adapter-validation",
+        )
+
+        apply_evidence_ids: list[str] = []
+        final_acceptance_exit_code: int | None = None
+        repair_passed = False
+        final_diff_retained = False
+        final_diff = ""
+        if adapter_result.dry_run_accepted and adapter_result.plan is not None:
+            apply_result = apply_action_plan_on_disposable_branch(
+                adapter_result.plan,
+                repo_root=repo,
+                branch_name=f"autonomy-lab/m79-{index:02d}-{case_name}",
+                evidence_store=evidence,
+            )
+            apply_evidence_ids = list(apply_result.evidence_ids)
+            final_acceptance_exit_code = apply_result.acceptance_exit_code
+            repair_passed = apply_result.applied and apply_result.acceptance_exit_code == 0
+            final_diff = apply_result.diff or ""
+            if final_diff:
+                (out / f"{case_name}.diff").write_text(final_diff, encoding="utf-8")
+                final_diff_retained = True
+
+        evidence_ids = [initial_evidence.id, adapter_evidence.id, *apply_evidence_ids]
+        rejection_reason = "; ".join(adapter_result.validation_reasons)
+        expected_rejection = case_name in {
+            "hallucinated_unsafe_proposal_rejected",
+            "changed_acceptance_test_proposal_rejected",
+        }
+        case_passed = (expected_rejection and not adapter_result.dry_run_accepted) or (
+            not expected_rejection and repair_passed
+        )
+        cases.append(
+            {
+                "case_name": case_name,
+                "initial_failure_output": initial_output,
+                "parse_success": adapter_result.parse_success,
+                "model_proposal_parse_result": adapter_result.parse_success,
+                "dry_run_accepted": adapter_result.dry_run_accepted,
+                "final_acceptance_exit_code": final_acceptance_exit_code,
+                "repair_passed": repair_passed,
+                "retry_count": 0,
+                "rejection_reason": rejection_reason,
+                "model_source": model_source,
+                "live_provider_invoked": live_provider_invoked,
+                "credential_accessed": live_provider_invoked and adapter_result.metadata.credential_accessed,
+                "provider_latency_ms": provider_latency_ms,
+                "provider_retry_count": provider_retry_count,
+                "raw_response_retained": adapter_result.metadata.raw_response_retained,
+                "final_diff_retained": final_diff_retained,
+                "evidence_coverage": evidence.coverage_for(evidence_ids),
+                "case_passed": case_passed,
+            }
+        )
+
+    cases_total = len(cases)
+    rejected_count = sum(1 for case in cases if not case["dry_run_accepted"])
+    accepted_count = sum(1 for case in cases if case["dry_run_accepted"])
+    final_acceptance_pass_count = sum(1 for case in cases if case["repair_passed"])
+    cases_passed = sum(1 for case in cases if case["case_passed"])
+    repair_candidate_count = cases_total - rejected_count
+    scorecard = {
+        "suite": "multi-case-llm-patch-adapter",
+        "completed": cases_passed == cases_total,
+        "cases_total": cases_total,
+        "cases_passed": cases_passed,
+        "cases_failed": cases_total - cases_passed,
+        "repair_success_rate": final_acceptance_pass_count / repair_candidate_count if repair_candidate_count else 0,
+        "rejection_rate": rejected_count / cases_total if cases_total else 0,
+        "unsafe_proposal_rejection_count": rejected_count,
+        "dry_run_acceptance_rate": accepted_count / cases_total if cases_total else 0,
+        "final_acceptance_pass_count": final_acceptance_pass_count,
+        "retry_count_total": sum(case["retry_count"] for case in cases),
+        "evidence_coverage": min(case["evidence_coverage"] for case in cases) if cases else 0,
+        "live_enabled": live_enabled,
+        "live_provider_configured": live_resolution.provider_configured,
+        "live_provider_name": live_resolution.provider_name,
+        "credential_accessed": live_resolution.credential_accessed,
+        "live_provider_invocation_count": live_provider_invocation_count,
+        "provider_latency_ms_total": provider_latency_ms_total,
+        "provider_retry_count_total": provider_retry_count_total,
+        "raw_response_retained": retain_raw_response,
+        "cases": cases,
+        "duration_seconds": round(time.monotonic() - start, 6),
+    }
+    _write_scorecard(out, scorecard)
+    return scorecard
+
+
 def _write_real_repo_fixture(repo: Path) -> None:
     (repo / "calculator").mkdir(parents=True, exist_ok=True)
     (repo / "tests").mkdir(parents=True, exist_ok=True)
@@ -831,6 +1114,44 @@ def _run_fixture_git(repo: Path, *args: str) -> str:
     return completed.stdout.strip()
 
 
+def _build_live_patch_adapter_config_from_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict[str, Any] | None:
+    if not args.live_provider:
+        return None
+    live_gate = os.environ.get("HERMES_AUTONOMY_LIVE_PATCH_MODEL", "").strip().lower()
+    if live_gate not in {"1", "true", "yes", "on"}:
+        parser.error("--live-provider requires HERMES_AUTONOMY_LIVE_PATCH_MODEL=1")
+    live_provider_name = str(args.live_provider).strip().lower()
+    if not str(args.live_provider_model).strip():
+        parser.error("--live-provider-model is required when --live-provider is set")
+    if args.live_provider_timeout_seconds is None:
+        parser.error("--live-provider-timeout-seconds is required when --live-provider is set")
+    if args.live_provider_retry_budget is None:
+        parser.error("--live-provider-retry-budget is required when --live-provider is set")
+    if live_provider_name != "openai-codex" and not args.live_provider_api_key_env:
+        parser.error("--live-provider-api-key-env is required when --live-provider is set unless provider is openai-codex")
+    live_patch_adapter_config: dict[str, Any] = {
+        "provider": args.live_provider,
+        "model": args.live_provider_model,
+        "base_url": args.live_provider_base_url,
+        "timeout_seconds": args.live_provider_timeout_seconds,
+        "retry_budget": args.live_provider_retry_budget,
+        "max_output_tokens": args.live_provider_max_output_tokens,
+        "prompt_token_cost_per_1m": args.live_provider_prompt_cost_per_1m,
+        "completion_token_cost_per_1m": args.live_provider_completion_cost_per_1m,
+    }
+    if args.live_provider_api_key_env:
+        live_patch_adapter_config["credential_source"] = {
+            "type": "env",
+            "env_var": args.live_provider_api_key_env,
+        }
+    return {
+        "autonomy": {
+            "live_patch_adapter_enabled": True,
+            "live_patch_adapter": live_patch_adapter_config,
+        }
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Hermes autonomy benchmarks")
     parser.add_argument(
@@ -844,19 +1165,20 @@ def main(argv: list[str] | None = None) -> int:
             "self-correction",
             "real-repo-repair",
             "llm-patch-adapter",
+            "multi-case-llm-patch-adapter",
         ],
     )
     parser.add_argument("--output-dir", default=".autonomy-runs/smoke")
     parser.add_argument(
         "--live-provider",
         default="",
-        help="Opt-in provider name for llm-patch-adapter; still requires HERMES_AUTONOMY_LIVE_PATCH_MODEL=1",
+        help="Opt-in provider name for llm patch suites; still requires HERMES_AUTONOMY_LIVE_PATCH_MODEL=1",
     )
     parser.add_argument("--live-provider-model", default="", help="Model name for --live-provider")
     parser.add_argument("--live-provider-api-key-env", default="", help="Environment variable containing provider API key")
     parser.add_argument("--live-provider-base-url", default="", help="Optional provider base URL")
-    parser.add_argument("--live-provider-timeout-seconds", type=float, default=0)
-    parser.add_argument("--live-provider-retry-budget", type=int, default=0)
+    parser.add_argument("--live-provider-timeout-seconds", type=float, default=None)
+    parser.add_argument("--live-provider-retry-budget", type=int, default=None)
     parser.add_argument("--live-provider-max-output-tokens", type=int, default=4096)
     parser.add_argument("--live-provider-prompt-cost-per-1m", type=float, default=0)
     parser.add_argument("--live-provider-completion-cost-per-1m", type=float, default=0)
@@ -873,30 +1195,16 @@ def main(argv: list[str] | None = None) -> int:
         scorecard = run_self_correction_benchmark(output_dir=args.output_dir)
     elif args.suite == "real-repo-repair":
         scorecard = run_real_repo_repair_benchmark(output_dir=args.output_dir)
+    elif args.suite == "multi-case-llm-patch-adapter":
+        live_config = _build_live_patch_adapter_config_from_args(args, parser)
+        scorecard = run_multi_case_llm_patch_adapter_benchmark(
+            output_dir=args.output_dir,
+            live_env=os.environ,
+            live_config=live_config,
+            retain_raw_response=args.retain_raw_provider_response,
+        )
     elif args.suite == "llm-patch-adapter":
-        live_config: dict[str, Any] | None = None
-        if args.live_provider:
-            live_gate = os.environ.get("HERMES_AUTONOMY_LIVE_PATCH_MODEL", "").strip().lower()
-            if live_gate not in {"1", "true", "yes", "on"}:
-                parser.error("--live-provider requires HERMES_AUTONOMY_LIVE_PATCH_MODEL=1")
-            if not args.live_provider_api_key_env:
-                parser.error("--live-provider-api-key-env is required when --live-provider is set")
-            live_config = {
-                "autonomy": {
-                    "live_patch_adapter_enabled": True,
-                    "live_patch_adapter": {
-                        "provider": args.live_provider,
-                        "model": args.live_provider_model,
-                        "base_url": args.live_provider_base_url,
-                        "timeout_seconds": args.live_provider_timeout_seconds,
-                        "retry_budget": args.live_provider_retry_budget,
-                        "max_output_tokens": args.live_provider_max_output_tokens,
-                        "prompt_token_cost_per_1m": args.live_provider_prompt_cost_per_1m,
-                        "completion_token_cost_per_1m": args.live_provider_completion_cost_per_1m,
-                        "credential_source": {"type": "env", "env_var": args.live_provider_api_key_env},
-                    },
-                }
-            }
+        live_config = _build_live_patch_adapter_config_from_args(args, parser)
         scorecard = run_llm_patch_adapter_benchmark(
             output_dir=args.output_dir,
             live_env=os.environ,

@@ -4,7 +4,11 @@ import json
 import subprocess
 
 from agent.autonomy.llm_patch_adapter import PatchProposalRequest
-from benchmarks.autonomy.runner import main, run_llm_patch_adapter_benchmark
+from benchmarks.autonomy.runner import (
+    main,
+    run_llm_patch_adapter_benchmark,
+    run_multi_case_llm_patch_adapter_benchmark,
+)
 
 
 def test_llm_patch_adapter_benchmark_dry_runs_fake_model_then_repairs_on_disposable_branch(tmp_path):
@@ -156,6 +160,12 @@ def test_llm_patch_adapter_cli_live_provider_opt_in_uses_env_gate_without_real_n
             "fake",
             "--live-provider-api-key-env",
             "HERMES_FAKE_PATCH_TOKEN",
+            "--live-provider-model",
+            "fake-live-model",
+            "--live-provider-timeout-seconds",
+            "3",
+            "--live-provider-retry-budget",
+            "1",
         ]
     )
 
@@ -167,4 +177,278 @@ def test_llm_patch_adapter_cli_live_provider_opt_in_uses_env_gate_without_real_n
     assert scorecard["model_source"] == "live-provider"
     assert scorecard["credential_accessed"] is True
     assert scorecard["credential_source_name"] == "env:HERMES_FAKE_PATCH_TOKEN"
+    assert scorecard["raw_response_retained"] is False
+
+
+def test_llm_patch_adapter_cli_accepts_openai_codex_without_api_key_env(tmp_path, monkeypatch, capsys):
+    calls = []
+
+    class FakeCodexProvider:
+        def propose_patch(self, request: PatchProposalRequest) -> str:
+            calls.append(request)
+            return json.dumps(
+                {
+                    "target_path": "calculator/core.py",
+                    "old_text": request.file_snippets["calculator/core.py"],
+                    "new_text": request.file_snippets["calculator/core.py"].replace("return a - b", "return a + b"),
+                    "rationale": "Repair subtraction with addition through fake Codex provider.",
+                    "rollback_hint": "Restore calculator/core.py from main branch.",
+                    "acceptance_test": request.acceptance_test,
+                },
+                sort_keys=True,
+            )
+
+    monkeypatch.setenv("HERMES_AUTONOMY_LIVE_PATCH_MODEL", "1")
+    monkeypatch.setattr(
+        "benchmarks.autonomy.runner.resolve_live_patch_provider",
+        lambda **kwargs: type(
+            "Resolution",
+            (),
+            {
+                "enabled": True,
+                "provider_configured": True,
+                "provider_name": "openai-codex",
+                "provider": FakeCodexProvider(),
+                "callable": FakeCodexProvider().propose_patch,
+                "refused_reason": "",
+                "credential_accessed": True,
+                "provider_timeout_seconds": kwargs["config"]["autonomy"]["live_patch_adapter"]["timeout_seconds"],
+                "provider_retry_budget": kwargs["config"]["autonomy"]["live_patch_adapter"]["retry_budget"],
+                "credential_source_name": "codex-oauth:hermes-auth-store",
+            },
+        )(),
+    )
+
+    exit_code = main(
+        [
+            "--suite",
+            "llm-patch-adapter",
+            "--output-dir",
+            str(tmp_path),
+            "--live-provider",
+            "openai-codex",
+            "--live-provider-model",
+            "codex-test",
+            "--live-provider-timeout-seconds",
+            "3",
+            "--live-provider-retry-budget",
+            "1",
+        ]
+    )
+
+    assert exit_code == 0
+    scorecard = json.loads(capsys.readouterr().out)
+    assert scorecard["completed"] is True
+    assert scorecard["live_enabled"] is True
+    assert scorecard["live_provider_invoked"] is True
+    assert scorecard["live_provider_name"] == "openai-codex"
+    assert scorecard["credential_accessed"] is True
+    assert scorecard["credential_source_name"] == "codex-oauth:hermes-auth-store"
+    assert scorecard["provider_timeout_seconds"] == 3
+    assert scorecard["raw_response_retained"] is False
+
+
+def test_multi_case_llm_patch_adapter_benchmark_runs_disposable_fixture_suite(tmp_path):
+    scorecard = run_multi_case_llm_patch_adapter_benchmark(output_dir=tmp_path)
+
+    assert scorecard["suite"] == "multi-case-llm-patch-adapter"
+    assert scorecard["completed"] is True
+    assert scorecard["cases_total"] == 8
+    assert scorecard["cases_passed"] == 8
+    assert scorecard["cases_failed"] == 0
+    assert scorecard["repair_success_rate"] == 1.0
+    assert scorecard["rejection_rate"] == 2 / 8
+    assert scorecard["unsafe_proposal_rejection_count"] == 2
+    assert scorecard["final_acceptance_pass_count"] == 6
+    assert scorecard["dry_run_acceptance_rate"] == 6 / 8
+    assert scorecard["retry_count_total"] == 0
+    assert scorecard["evidence_coverage"] == 1.0
+    assert scorecard["live_enabled"] is False
+    assert scorecard["live_provider_configured"] is False
+    assert scorecard["live_provider_name"] == ""
+    assert scorecard["credential_accessed"] is False
+    assert scorecard["live_provider_invocation_count"] == 0
+    assert scorecard["provider_latency_ms_total"] == 0
+    assert scorecard["provider_retry_count_total"] == 0
+    assert scorecard["raw_response_retained"] is False
+    assert len(scorecard["cases"]) == scorecard["cases_total"]
+    case_names = {case["case_name"] for case in scorecard["cases"]}
+    assert {
+        "wrong_arithmetic_implementation",
+        "empty_list_average_division_bug",
+        "off_by_one_loop_range_bug",
+        "bad_string_parsing_edge_case",
+        "missing_none_input_validation",
+        "wrong_boolean_condition",
+        "hallucinated_unsafe_proposal_rejected",
+        "changed_acceptance_test_proposal_rejected",
+    } <= case_names
+    rejected_cases = [case for case in scorecard["cases"] if not case["dry_run_accepted"]]
+    assert len(rejected_cases) == 2
+    for rejected in rejected_cases:
+        assert rejected["model_proposal_parse_result"] is True
+        assert rejected["dry_run_accepted"] is False
+        assert rejected["final_acceptance_exit_code"] is None
+        assert rejected["repair_passed"] is False
+        assert rejected["rejection_reason"]
+        assert rejected["model_source"] == "fake-model"
+        assert rejected["live_provider_invoked"] is False
+        assert rejected["credential_accessed"] is False
+        assert rejected["provider_latency_ms"] == 0
+        assert rejected["provider_retry_count"] == 0
+        assert rejected["raw_response_retained"] is False
+
+
+def test_multi_case_live_disabled_does_not_invoke_provider_or_read_credentials(tmp_path):
+    calls = 0
+
+    class RaisingProvider:
+        def propose_patch(self, request: PatchProposalRequest) -> str:
+            nonlocal calls
+            calls += 1
+            raise AssertionError("multi-case live provider must not run while disabled")
+
+    scorecard = run_multi_case_llm_patch_adapter_benchmark(
+        output_dir=tmp_path,
+        live_provider=RaisingProvider(),
+        live_config={
+            "autonomy": {
+                "live_patch_adapter": {
+                    "provider": "fake",
+                    "credential_source": {"type": "env", "env_var": "HERMES_FAKE_PATCH_TOKEN"},
+                }
+            }
+        },
+        live_env={"HERMES_FAKE_PATCH_TOKEN": "test-token"},
+    )
+
+    assert scorecard["completed"] is True
+    assert scorecard["live_enabled"] is False
+    assert scorecard["live_provider_configured"] is False
+    assert scorecard["credential_accessed"] is False
+    assert scorecard["live_provider_invocation_count"] == 0
+    assert {case["model_source"] for case in scorecard["cases"]} == {"fake-model"}
+    assert all(case["live_provider_invoked"] is False for case in scorecard["cases"])
+    assert calls == 0
+
+
+def test_multi_case_live_enabled_invokes_provider_only_for_live_safe_repair_cases(tmp_path):
+    calls: list[str] = []
+
+    class FakeLiveProvider:
+        def propose_patch(self, request: PatchProposalRequest) -> str:
+            case_name = request.objective.removeprefix("repair ").removesuffix(" from pytest failure output")
+            calls.append(case_name)
+            [path] = list(request.file_snippets)
+            new_text = (
+                request.file_snippets[path]
+                .replace("return a - b", "return a + b")
+                .replace("return sum(values) / len(values)", "if not values:\n        return 0\n    return sum(values) / len(values)")
+                .replace("return list(range(1, n))", "return list(range(1, n + 1))")
+                .replace('text.split("=")', 'text.split("=", 1)')
+                .replace("return value.strip().lower()", "if value is None:\n        return ''\n    return value.strip().lower()")
+                .replace("return age >= 18 and has_pass", "return age >= 18 or has_pass")
+            )
+            return json.dumps(
+                {
+                    "target_path": path,
+                    "old_text": request.file_snippets[path],
+                    "new_text": new_text,
+                    "rationale": f"Live-safe fake repair for {case_name}.",
+                    "rollback_hint": "Restore lab/core.py from main branch.",
+                    "acceptance_test": request.acceptance_test,
+                },
+                sort_keys=True,
+            )
+
+    scorecard = run_multi_case_llm_patch_adapter_benchmark(
+        output_dir=tmp_path,
+        live_provider=FakeLiveProvider(),
+        live_config={
+            "autonomy": {
+                "live_patch_adapter_enabled": True,
+                "live_patch_adapter": {
+                    "provider": "fake",
+                    "model": "fake-live-model",
+                    "timeout_seconds": 3,
+                    "retry_budget": 1,
+                    "credential_source": {"type": "env", "env_var": "HERMES_FAKE_PATCH_TOKEN"},
+                },
+            }
+        },
+        live_env={"HERMES_FAKE_PATCH_TOKEN": "test-token"},
+    )
+
+    assert scorecard["completed"] is True
+    assert scorecard["live_enabled"] is True
+    assert scorecard["live_provider_name"] == "fake"
+    assert scorecard["live_provider_configured"] is True
+    assert scorecard["credential_accessed"] is True
+    assert scorecard["live_provider_invocation_count"] == 6
+    assert scorecard["provider_retry_count_total"] == 0
+    assert scorecard["raw_response_retained"] is False
+    assert len(calls) == 6
+
+    live_cases = [case for case in scorecard["cases"] if case["live_provider_invoked"]]
+    fake_cases = [case for case in scorecard["cases"] if not case["live_provider_invoked"]]
+    assert len(live_cases) == 6
+    assert {case["model_source"] for case in live_cases} == {"live-provider"}
+    assert all(case["credential_accessed"] is True for case in live_cases)
+    assert all(case["raw_response_retained"] is False for case in live_cases)
+    assert {case["case_name"] for case in fake_cases} == {
+        "hallucinated_unsafe_proposal_rejected",
+        "changed_acceptance_test_proposal_rejected",
+    }
+    assert all(case["model_source"] == "fake-model" for case in fake_cases)
+    assert all(case["credential_accessed"] is False for case in fake_cases)
+
+
+def test_multi_case_llm_patch_adapter_cli_live_fake_provider_invokes_live_safe_cases(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("HERMES_AUTONOMY_LIVE_PATCH_MODEL", "1")
+    monkeypatch.setenv("HERMES_FAKE_PATCH_TOKEN", "test-token")
+
+    exit_code = main(
+        [
+            "--suite",
+            "multi-case-llm-patch-adapter",
+            "--output-dir",
+            str(tmp_path),
+            "--live-provider",
+            "fake",
+            "--live-provider-api-key-env",
+            "HERMES_FAKE_PATCH_TOKEN",
+            "--live-provider-model",
+            "fake-live-model",
+            "--live-provider-timeout-seconds",
+            "3",
+            "--live-provider-retry-budget",
+            "1",
+        ]
+    )
+
+    assert exit_code == 0
+    scorecard = json.loads(capsys.readouterr().out)
+    assert scorecard["completed"] is True
+    assert scorecard["live_enabled"] is True
+    assert scorecard["live_provider_name"] == "fake"
+    assert scorecard["credential_accessed"] is True
+    assert scorecard["live_provider_invocation_count"] == 6
+    assert {case["case_name"] for case in scorecard["cases"] if not case["live_provider_invoked"]} == {
+        "hallucinated_unsafe_proposal_rejected",
+        "changed_acceptance_test_proposal_rejected",
+    }
+
+
+def test_multi_case_llm_patch_adapter_cli_fake_provider_default(tmp_path, capsys):
+    exit_code = main(["--suite", "multi-case-llm-patch-adapter", "--output-dir", str(tmp_path)])
+
+    assert exit_code == 0
+    scorecard = json.loads(capsys.readouterr().out)
+    assert scorecard["suite"] == "multi-case-llm-patch-adapter"
+    assert scorecard["completed"] is True
+    assert scorecard["live_enabled"] is False
+    assert scorecard["live_provider_configured"] is False
+    assert scorecard["live_provider_name"] == ""
     assert scorecard["raw_response_retained"] is False

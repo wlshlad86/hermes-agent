@@ -273,6 +273,7 @@ class OpenAIResponsesPatchProvider:
     model: str
     api_key: str = field(repr=False)
     base_url: str | None = None
+    default_headers: Mapping[str, str] | None = None
     timeout_seconds: float = 0
     max_output_tokens: int = 4096
     prompt_token_cost_per_1m: float = 0
@@ -301,15 +302,74 @@ class OpenAIResponsesPatchProvider:
         return _extract_openai_response_text(response)
 
     def _client(self) -> Any:
+        client_kwargs: dict[str, Any] = {
+            "api_key": self.api_key,
+            "base_url": self.base_url or None,
+            "timeout": self.timeout_seconds or None,
+        }
+        if self.default_headers:
+            client_kwargs["default_headers"] = dict(self.default_headers)
+        if self.client_factory is not None:
+            return self.client_factory(**client_kwargs)
+        from openai import OpenAI
+
+        return OpenAI(**client_kwargs)
+
+
+_CODEX_PATCH_BASE_URL = "https://chatgpt.com/backend-api/codex"
+
+
+@dataclass(slots=True)
+class OpenAICodexPatchProvider:
+    """Codex subscription-auth PatchProposal provider, behind explicit live gates."""
+
+    model: str
+    access_token: str = field(repr=False)
+    base_url: str = _CODEX_PATCH_BASE_URL
+    timeout_seconds: float = 0
+    client_factory: Callable[..., Any] | None = field(default=None, repr=False)
+    last_usage: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+
+    def propose_patch(self, request: PatchProposalRequest) -> str:
+        client = self._client()
+        event_stream = client.responses.create(
+            model=self.model,
+            instructions="You are Hermes' live PatchProposal adapter. Return only PatchProposal JSON.",
+            input=_codex_patch_input(request),
+            store=False,
+            stream=True,
+            timeout=self.timeout_seconds or None,
+        )
+        try:
+            response = _consume_codex_patch_stream(event_stream, model=self.model)
+        finally:
+            close_fn = getattr(event_stream, "close", None)
+            if callable(close_fn):
+                close_fn()
+        usage = _extract_openai_usage(response)
+        self.last_usage = {
+            **usage,
+            "estimated_cost_usd": 0,
+        }
+        return _extract_openai_response_text(response)
+
+    def _client(self) -> Any:
+        headers = _codex_headers(self.access_token)
         if self.client_factory is not None:
             return self.client_factory(
-                api_key=self.api_key,
+                api_key=self.access_token,
                 base_url=self.base_url,
                 timeout=self.timeout_seconds or None,
+                default_headers=headers,
             )
         from openai import OpenAI
 
-        return OpenAI(api_key=self.api_key, base_url=self.base_url or None, timeout=self.timeout_seconds or None)
+        return OpenAI(
+            api_key=self.access_token,
+            base_url=self.base_url,
+            timeout=self.timeout_seconds or None,
+            default_headers=headers,
+        )
 
 
 def resolve_live_patch_provider(
@@ -320,6 +380,7 @@ def resolve_live_patch_provider(
     injected_credential_sources: Mapping[str, Callable[[], Mapping[str, Any]]] | None = None,
     fake_provider_response: str = "{}",
     fake_registry: Mapping[str, LivePatchProvider] | None = None,
+    codex_credential_resolver: Callable[[], Mapping[str, Any]] | None = None,
 ) -> LivePatchProviderResolution:
     """Resolve a live provider path behind a two-gate boundary.
 
@@ -351,7 +412,7 @@ def resolve_live_patch_provider(
             provider_retry_budget=retry_budget,
         )
 
-    known_provider_names = {"fake", "openai"}
+    known_provider_names = {"fake", "openai", "openai-codex"}
     if provider_name not in known_provider_names:
         return _provider_resolution(
             enabled=True,
@@ -362,35 +423,55 @@ def resolve_live_patch_provider(
             provider_retry_budget=retry_budget,
         )
 
-    credential_source_name, credential_callable = _resolve_credential_source(
-        provider_config=provider_config,
-        env=env,
-        credential_loader=credential_loader,
-        injected_credential_sources=injected_credential_sources,
-    )
-    if credential_callable is None:
-        return _provider_resolution(
-            enabled=True,
-            provider_configured=True,
-            provider_name=provider_name,
-            refused_reason="credential_source_not_configured" if not credential_source_name else credential_source_name,
-            provider_timeout_seconds=timeout_seconds,
-            provider_retry_budget=retry_budget,
+    if provider_name == "openai-codex":
+        credential_source_name = "codex-oauth"
+        codex_loader = codex_credential_resolver or _resolve_codex_runtime_credentials
+        try:
+            credentials = codex_loader()
+        except Exception as exc:
+            return _provider_resolution(
+                enabled=True,
+                provider_configured=True,
+                provider_name=provider_name,
+                refused_reason=f"credential_source_failed:{type(exc).__name__}",
+                provider_timeout_seconds=timeout_seconds,
+                provider_retry_budget=retry_budget,
+                credential_source_name=credential_source_name,
+                credential_accessed=True,
+            )
+        source = str(credentials.get("source", "") or "").strip()
+        if source:
+            credential_source_name = f"codex-oauth:{source}"
+    else:
+        credential_source_name, credential_callable = _resolve_credential_source(
+            provider_config=provider_config,
+            env=env,
+            credential_loader=credential_loader,
+            injected_credential_sources=injected_credential_sources,
         )
+        if credential_callable is None:
+            return _provider_resolution(
+                enabled=True,
+                provider_configured=True,
+                provider_name=provider_name,
+                refused_reason="credential_source_not_configured" if not credential_source_name else credential_source_name,
+                provider_timeout_seconds=timeout_seconds,
+                provider_retry_budget=retry_budget,
+            )
 
-    try:
-        credentials = credential_callable()
-    except Exception as exc:
-        return _provider_resolution(
-            enabled=True,
-            provider_configured=True,
-            provider_name=provider_name,
-            refused_reason=f"credential_source_failed:{type(exc).__name__}",
-            provider_timeout_seconds=timeout_seconds,
-            provider_retry_budget=retry_budget,
-            credential_source_name=credential_source_name,
-            credential_accessed=True,
-        )
+        try:
+            credentials = credential_callable()
+        except Exception as exc:
+            return _provider_resolution(
+                enabled=True,
+                provider_configured=True,
+                provider_name=provider_name,
+                refused_reason=f"credential_source_failed:{type(exc).__name__}",
+                provider_timeout_seconds=timeout_seconds,
+                provider_retry_budget=retry_budget,
+                credential_source_name=credential_source_name,
+                credential_accessed=True,
+            )
     provider, provider_refusal = _build_live_provider(
         provider_name=provider_name,
         provider_config=provider_config,
@@ -498,6 +579,22 @@ def _build_live_provider(
             completion_token_cost_per_1m=_nonnegative_float(provider_config.get("completion_token_cost_per_1m", 0)),
         )
         return provider, ""
+    if provider_name == "openai-codex":
+        access_token = _credential_api_key(credentials, provider_config=provider_config, default_env_var="CODEX_ACCESS_TOKEN")
+        if not access_token:
+            return None, "credential_missing:codex_oauth_token"
+        model = str(provider_config.get("model", "")).strip()
+        if not model:
+            return None, "provider_model_not_configured"
+        provider = OpenAICodexPatchProvider(
+            model=model,
+            access_token=access_token,
+            base_url=_optional_string(provider_config.get("base_url"))
+            or _optional_string(credentials.get("base_url"))
+            or _CODEX_PATCH_BASE_URL,
+            timeout_seconds=timeout_seconds,
+        )
+        return provider, ""
     return None, f"unknown_provider:{provider_name}"
 
 
@@ -535,6 +632,18 @@ def _optional_string(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _resolve_codex_runtime_credentials() -> Mapping[str, Any]:
+    from hermes_cli.auth import resolve_codex_runtime_credentials
+
+    return resolve_codex_runtime_credentials()
+
+
+def _codex_headers(access_token: str) -> Mapping[str, str]:
+    from agent.auxiliary_client import _codex_cloudflare_headers
+
+    return _codex_cloudflare_headers(access_token)
 
 
 def _positive_int(value: Any, *, default: int) -> int:
@@ -685,6 +794,26 @@ def _openai_patch_prompt(request: PatchProposalRequest) -> str:
             json.dumps(request.prompt_packet.to_dict(), sort_keys=True, separators=(",", ":")),
         ]
     )
+
+
+def _codex_patch_input(request: PatchProposalRequest) -> list[dict[str, Any]]:
+    return [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": json.dumps(request.prompt_packet.to_dict(), sort_keys=True, separators=(",", ":")),
+                }
+            ],
+        }
+    ]
+
+
+def _consume_codex_patch_stream(event_stream: Any, *, model: str) -> Any:
+    from agent.codex_runtime import _consume_codex_event_stream
+
+    return _consume_codex_event_stream(event_stream, model=model)
 
 
 def _extract_openai_response_text(response: Any) -> str:
@@ -1063,7 +1192,12 @@ def _parse_patch_proposals_json(raw_response: str) -> tuple[list[PatchProposal],
 
     if isinstance(payload, dict) and "error" in payload:
         error = str(payload.get("error", "provider invocation failed"))
-        return [], [error], False
+        reasons = [error]
+        reason = str(payload.get("reason", "") or "")
+        if reason:
+            redacted_reason, _ = _redact_secret_text(reason)
+            reasons.append(f"provider failure reason: {redacted_reason}")
+        return [], reasons, False
 
     payloads: list[Any]
     if isinstance(payload, dict) and "proposals" in payload:

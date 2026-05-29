@@ -9,6 +9,7 @@ from agent.autonomy.llm_patch_adapter import (
     MAX_PATCH_PROMPT_PYTEST_OUTPUT_CHARS,
     MAX_PATCH_PROMPT_SNIPPET_CHARS,
     LivePatchProvider,
+    OpenAICodexPatchProvider,
     OpenAIResponsesPatchProvider,
     PatchProposalRequest,
     build_patch_proposal_prompt_packet,
@@ -813,6 +814,7 @@ def test_provider_retry_budget_stops_after_budget_exhausted(tmp_path):
     assert result.parse_success is False
     assert result.dry_run_accepted is False
     assert "provider invocation failed after retry budget exhausted" in result.validation_reasons
+    assert any("TimeoutError: fake timeout" in reason for reason in result.validation_reasons)
     assert result.metadata.retry_count == 1
 
 
@@ -1036,6 +1038,160 @@ def test_live_provider_resolution_unknown_injected_provider_is_refused_before_cr
     assert resolution.callable is None
     assert resolution.refused_reason == "unknown_provider:network"
     assert resolution.credential_accessed is False
+
+
+def test_openai_codex_provider_resolution_requires_gate_and_provider_before_reading_oauth_credentials():
+    credential_reads = 0
+
+    def codex_credentials():
+        nonlocal credential_reads
+        credential_reads += 1
+        return {"api_key": "codex-token", "base_url": "https://chatgpt.com/backend-api/codex"}
+
+    disabled = resolve_live_patch_provider(
+        config={
+            "autonomy": {
+                "live_patch_adapter_enabled": False,
+                "live_patch_adapter": {"provider": "openai-codex", "model": "codex-test"},
+            }
+        },
+        env={},
+        codex_credential_resolver=codex_credentials,
+    )
+    missing_provider = resolve_live_patch_provider(
+        config={"autonomy": {"live_patch_adapter_enabled": True, "live_patch_adapter": {}}},
+        env={},
+        codex_credential_resolver=codex_credentials,
+    )
+
+    assert disabled.refused_reason == "live_gate_disabled"
+    assert missing_provider.refused_reason == "provider_not_configured"
+    assert credential_reads == 0
+
+
+
+def test_openai_codex_provider_resolution_uses_oauth_credentials_without_env_api_key_and_hides_token():
+    credential_reads = 0
+
+    def codex_credentials():
+        nonlocal credential_reads
+        credential_reads += 1
+        return {
+            "api_key": "codex-secret-token",
+            "base_url": "https://chatgpt.com/backend-api/codex",
+            "source": "hermes-auth-store",
+        }
+
+    resolution = resolve_live_patch_provider(
+        config={
+            "autonomy": {
+                "live_patch_adapter_enabled": True,
+                "live_patch_adapter": {"provider": "openai-codex", "model": "codex-test", "timeout_seconds": 11},
+            }
+        },
+        env={"HERMES_AUTONOMY_LIVE_PATCH_MODEL": "1"},
+        codex_credential_resolver=codex_credentials,
+    )
+
+    assert resolution.provider_name == "openai-codex"
+    assert isinstance(resolution.provider, OpenAICodexPatchProvider)
+    assert resolution.callable is not None
+    assert resolution.refused_reason == ""
+    assert resolution.credential_accessed is True
+    assert resolution.credential_source_name == "codex-oauth:hermes-auth-store"
+    assert resolution.provider_timeout_seconds == 11
+    assert resolution.telemetry.provider_model == "codex-test"
+    assert credential_reads == 1
+    assert "codex-secret-token" not in repr(resolution.provider)
+
+
+
+def test_openai_codex_provider_uses_fake_client_headers_sanitized_prompt_and_usage():
+    created_calls = []
+    client_kwargs = {}
+
+    class ClosableEventStream(list):
+        def __init__(self):
+            super().__init__(
+                [
+                    {"type": "response.output_text.delta", "delta": _valid_response()},
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "status": "completed",
+                            "usage": {"input_tokens": 123, "output_tokens": 45, "total_tokens": 168},
+                        },
+                    },
+                ]
+            )
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    event_stream = ClosableEventStream()
+
+    class FakeResponses:
+        def create(self, **kwargs):
+            created_calls.append(kwargs)
+            return event_stream
+
+    class FakeCodexClient:
+        responses = FakeResponses()
+
+    def client_factory(**kwargs):
+        client_kwargs.update(kwargs)
+        return FakeCodexClient()
+
+    packet = build_patch_proposal_prompt_packet(
+        objective="repair add TOKEN=secret-value",
+        pytest_failure_output="AssertionError\nAuthorization: Bearer abcdef1234567890",
+        file_snippets={"module.py": "def add(a, b):\n    password='secret-value'\n    return a - b\n"},
+        acceptance_test="python -m pytest -q tests",
+    )
+    request = PatchProposalRequest(
+        objective=packet.objective,
+        pytest_failure_output=packet.pytest_failure_summary,
+        file_snippets=packet.file_snippets,
+        acceptance_test=packet.acceptance_test,
+        prompt_packet=packet,
+        prompt_metadata=packet.metadata,
+    )
+    provider = OpenAICodexPatchProvider(
+        model="codex-test",
+        access_token="codex-secret-token",
+        base_url="https://chatgpt.com/backend-api/codex",
+        timeout_seconds=5,
+        client_factory=client_factory,
+    )
+
+    raw_response = provider.propose_patch(request)
+
+    assert event_stream.closed is True
+    assert json.loads(raw_response)["target_path"] == "module.py"
+    assert client_kwargs["api_key"] == "codex-secret-token"
+    assert client_kwargs["base_url"] == "https://chatgpt.com/backend-api/codex"
+    assert client_kwargs["timeout"] == 5
+    assert client_kwargs["default_headers"]["originator"] == "codex_cli_rs"
+    assert "codex-secret-token" not in json.dumps(client_kwargs["default_headers"], sort_keys=True)
+    assert created_calls[0]["model"] == "codex-test"
+    assert created_calls[0]["instructions"] == "You are Hermes' live PatchProposal adapter. Return only PatchProposal JSON."
+    assert created_calls[0]["store"] is False
+    assert created_calls[0]["stream"] is True
+    assert created_calls[0]["timeout"] == 5
+    assert "max_output_tokens" not in created_calls[0]
+    assert isinstance(created_calls[0]["input"], list)
+    assert created_calls[0]["input"][0]["role"] == "user"
+    codex_input = json.dumps(created_calls[0]["input"], sort_keys=True)
+    assert "secret-value" not in codex_input
+    assert "abcdef1234567890" not in codex_input
+    assert provider.last_usage == {
+        "prompt_tokens": 123,
+        "completion_tokens": 45,
+        "total_tokens": 168,
+        "estimated_cost_usd": 0,
+    }
+
 
 
 def test_openai_provider_resolution_requires_credential_source_before_reading_credentials():
