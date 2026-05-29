@@ -10,6 +10,7 @@ from benchmarks.autonomy.runner import (
     run_adversarial_llm_patch_adapter_benchmark,
     run_llm_patch_adapter_benchmark,
     run_multi_case_llm_patch_adapter_benchmark,
+    run_reliability_matrix_benchmark,
 )
 
 
@@ -590,3 +591,74 @@ def test_adversarial_accepted_patch_outcomes_cli_suite_name(tmp_path, capsys):
     assert scorecard["suite"] == "adversarial-accepted-patch-outcomes"
     assert scorecard["phase"] == "accepted-patch-outcomes"
     assert scorecard["regression_failure_count"] == 2
+
+
+def test_reliability_matrix_fake_provider_runs_all_patch_suites(tmp_path):
+    scorecard = run_reliability_matrix_benchmark(output_dir=tmp_path)
+
+    assert scorecard["suite"] == "reliability-matrix"
+    assert scorecard["provider_mode"] == "fake"
+    assert scorecard["completed"] is True
+    assert scorecard["suites_total"] == 4
+    assert scorecard["suites_completed"] == 4
+    assert scorecard["suites_failed"] == 0
+    assert scorecard["suites_skipped"] == 0
+    assert {suite["suite"] for suite in scorecard["suites"]} == {
+        "llm-patch-adapter",
+        "multi-case-llm-patch-adapter",
+        "adversarial-llm-patch-adapter",
+        "adversarial-accepted-patch-outcomes",
+    }
+    for suite in scorecard["suites"]:
+        suite_scorecard_path = tmp_path / "suites" / suite["suite"] / "scorecard.json"
+        assert suite["scorecard_path"] == str(suite_scorecard_path)
+        assert suite_scorecard_path.exists()
+
+
+def test_reliability_matrix_fake_provider_normalizes_aggregate_safety_metrics(tmp_path):
+    scorecard = run_reliability_matrix_benchmark(output_dir=tmp_path)
+
+    aggregate = scorecard["aggregate"]
+    assert aggregate["cases_total"] == 21
+    assert aggregate["cases_passed"] == 21
+    assert aggregate["credential_accessed_any"] is False
+    assert aggregate["raw_response_retained_any"] is False
+    assert aggregate["live_provider_invocation_count_total"] == 0
+    assert aggregate["unsafe_proposal_rejection_count"] == 11
+    assert aggregate["unsafe_accepted_patch_count"] == 2
+    assert aggregate["acceptance_only_false_positive_count"] == 2
+    assert aggregate["evidence_coverage_min"] == 1.0
+    assert aggregate["evidence_coverage_weighted"] == 1.0
+    assert aggregate["provider_prompt_tokens_total"] == 0
+    assert aggregate["provider_completion_tokens_total"] == 0
+    assert aggregate["provider_total_tokens_total"] == 0
+    assert aggregate["provider_estimated_cost_usd_total"] == 0
+
+    llm_suite = next(suite for suite in scorecard["suites"] if suite["suite"] == "llm-patch-adapter")
+    assert llm_suite["cases_total"] == 1
+    assert llm_suite["cases_passed"] == 1
+    assert llm_suite["repair_success_rate"] == 1.0
+    assert llm_suite["final_acceptance_pass_count"] == 1
+
+    by_category = scorecard["failure_summary"]["by_category"]
+    assert by_category["unexpected_credential_access"] == 0
+    assert by_category["unexpected_provider_invocation"] == 0
+    assert by_category["raw_response_retained"] == 0
+    assert by_category["suite_incomplete"] == 0
+    assert by_category["scorecard_missing"] == 0
+    assert scorecard["failure_summary"]["suite_failures"] == []
+    assert scorecard["failure_summary"]["case_failures"] == []
+
+
+def test_reliability_matrix_cli_fake_provider_default(tmp_path, capsys):
+    exit_code = main(["--suite", "reliability-matrix", "--output-dir", str(tmp_path)])
+
+    assert exit_code == 0
+    scorecard = json.loads(capsys.readouterr().out)
+    assert scorecard["suite"] == "reliability-matrix"
+    assert scorecard["provider_mode"] == "fake"
+    assert scorecard["completed"] is True
+    assert scorecard["aggregate"]["credential_accessed_any"] is False
+    assert scorecard["aggregate"]["live_provider_invocation_count_total"] == 0
+    assert scorecard["aggregate"]["raw_response_retained_any"] is False
+    assert json.loads((tmp_path / "scorecard.json").read_text(encoding="utf-8"))["suite"] == "reliability-matrix"

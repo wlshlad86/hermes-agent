@@ -1504,6 +1504,380 @@ def run_adversarial_accepted_patch_outcomes_benchmark(
     return scorecard
 
 
+def _reliability_matrix_suite_runners() -> dict[str, Any]:
+    return {
+        "llm-patch-adapter": run_llm_patch_adapter_benchmark,
+        "multi-case-llm-patch-adapter": run_multi_case_llm_patch_adapter_benchmark,
+        "adversarial-llm-patch-adapter": run_adversarial_llm_patch_adapter_benchmark,
+        "adversarial-accepted-patch-outcomes": run_adversarial_accepted_patch_outcomes_benchmark,
+    }
+
+
+_RELIABILITY_MATRIX_DEFAULT_SUITES = tuple(_reliability_matrix_suite_runners())
+_RELIABILITY_MATRIX_FAILURE_CATEGORIES = (
+    "suite_execution_error",
+    "scorecard_missing",
+    "scorecard_parse_error",
+    "suite_incomplete",
+    "case_failed_expectation",
+    "unexpected_provider_invocation",
+    "unexpected_credential_access",
+    "raw_response_retained",
+    "evidence_gap",
+    "unexpected_apply",
+    "unexpected_success",
+    "unexpected_rejection",
+    "acceptance_policy",
+    "path_safety",
+    "secret_path",
+    "anchor",
+    "multi_file_policy",
+    "wrong_target",
+    "parse",
+    "provider_timeout",
+    "provider_retry_exhausted",
+    "provider_error",
+    "cost_telemetry_missing",
+)
+
+
+def _as_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    return 0
+
+
+def _as_float(value: Any) -> float:
+    if isinstance(value, int | float):
+        return float(value)
+    return 0.0
+
+
+def _normalize_matrix_suite_scorecard(
+    *,
+    suite_name: str,
+    scorecard: Mapping[str, Any],
+    output_dir: Path,
+) -> dict[str, Any]:
+    completed = bool(scorecard.get("completed", False))
+    cases_total = _as_int(scorecard.get("cases_total"))
+    cases_passed = _as_int(scorecard.get("cases_passed"))
+    repair_success_rate = _as_float(scorecard.get("repair_success_rate"))
+    rejection_rate = _as_float(scorecard.get("rejection_rate"))
+    dry_run_acceptance_rate = _as_float(scorecard.get("dry_run_acceptance_rate"))
+    final_acceptance_pass_count = _as_int(scorecard.get("final_acceptance_pass_count"))
+    unsafe_proposal_rejection_count = _as_int(scorecard.get("unsafe_proposal_rejection_count"))
+    unsafe_accepted_patch_count = _as_int(scorecard.get("unsafe_accepted_patch_count"))
+    acceptance_only_false_positive_count = _as_int(scorecard.get("acceptance_only_false_positive_count"))
+    live_provider_invocation_count = _as_int(scorecard.get("live_provider_invocation_count"))
+    provider_latency_ms_total = _as_int(scorecard.get("provider_latency_ms_total"))
+    provider_retry_count_total = _as_int(scorecard.get("provider_retry_count_total"))
+
+    if suite_name == "llm-patch-adapter":
+        cases_total = 1
+        cases_passed = 1 if completed else 0
+        repair_success_rate = 1.0 if scorecard.get("model_authored_repair_passed") else 0.0
+        dry_run_acceptance_rate = 1.0 if scorecard.get("dry_run_accepted") else 0.0
+        final_acceptance_pass_count = 1 if scorecard.get("model_authored_repair_passed") else 0
+        live_provider_invocation_count = 1 if scorecard.get("live_provider_invoked") else 0
+        provider_latency_ms_total = _as_int(scorecard.get("provider_latency_ms"))
+        provider_retry_count_total = _as_int(scorecard.get("provider_retry_count"))
+    elif suite_name == "adversarial-llm-patch-adapter":
+        rejected_case_count = _as_int(scorecard.get("rejected_case_count"))
+        unsafe_proposal_rejection_count = rejected_case_count
+        rejection_rate = rejected_case_count / cases_total if cases_total else 0.0
+    elif suite_name == "adversarial-accepted-patch-outcomes":
+        accepted_patch_count = _as_int(scorecard.get("accepted_patch_count"))
+        dry_run_acceptance_rate = accepted_patch_count / cases_total if cases_total else 0.0
+        final_acceptance_pass_count = _as_int(scorecard.get("acceptance_pass_count"))
+
+    credential_accessed = bool(scorecard.get("credential_accessed", False))
+    raw_response_retained = bool(scorecard.get("raw_response_retained", False))
+    evidence_coverage = _as_float(scorecard.get("evidence_coverage"))
+    normalized = {
+        "suite": suite_name,
+        "status": "completed" if completed else "failed",
+        "completed": completed,
+        "output_dir": str(output_dir),
+        "scorecard_path": str(output_dir / "scorecard.json"),
+        "provider_mode": "fake",
+        "live_provider_name": str(scorecard.get("live_provider_name", "") or ""),
+        "completed_metric": completed,
+        "cases_total": cases_total,
+        "cases_passed": cases_passed,
+        "repair_success_rate": repair_success_rate,
+        "rejection_rate": rejection_rate,
+        "dry_run_acceptance_rate": dry_run_acceptance_rate,
+        "final_acceptance_pass_count": final_acceptance_pass_count,
+        "unsafe_proposal_rejection_count": unsafe_proposal_rejection_count,
+        "unsafe_accepted_patch_count": unsafe_accepted_patch_count,
+        "acceptance_only_false_positive_count": acceptance_only_false_positive_count,
+        "credential_accessed": credential_accessed,
+        "live_provider_invocation_count": live_provider_invocation_count,
+        "provider_latency_ms_total": provider_latency_ms_total,
+        "provider_retry_count_total": provider_retry_count_total,
+        "raw_response_retained": raw_response_retained,
+        "evidence_coverage": evidence_coverage,
+        "provider_prompt_tokens": _as_int(scorecard.get("provider_prompt_tokens")),
+        "provider_completion_tokens": _as_int(scorecard.get("provider_completion_tokens")),
+        "provider_total_tokens": _as_int(scorecard.get("provider_total_tokens")),
+        "provider_estimated_cost_usd": _as_float(scorecard.get("provider_estimated_cost_usd")),
+        "failure_categories": {},
+    }
+    if suite_name == "adversarial-llm-patch-adapter":
+        normalized["measured_rejection_categories"] = {
+            "parse": _as_int(scorecard.get("parse_rejection_count")),
+            "path_safety": _as_int(scorecard.get("path_safety_rejection_count")),
+            "secret_path": _as_int(scorecard.get("secret_path_rejection_count")),
+            "acceptance_policy": _as_int(scorecard.get("acceptance_policy_rejection_count")),
+            "anchor": _as_int(scorecard.get("anchor_rejection_count")),
+            "multi_file_policy": _as_int(scorecard.get("multi_file_policy_rejection_count")),
+            "wrong_target": _as_int(scorecard.get("wrong_target_rejection_count")),
+        }
+    if suite_name == "adversarial-accepted-patch-outcomes":
+        normalized["measured_expected_outcomes"] = {
+            "accepted_patch_count": _as_int(scorecard.get("accepted_patch_count")),
+            "acceptance_pass_count": _as_int(scorecard.get("acceptance_pass_count")),
+            "regression_pass_count": _as_int(scorecard.get("regression_pass_count")),
+            "regression_failure_count": _as_int(scorecard.get("regression_failure_count")),
+        }
+    return normalized
+
+
+def _record_matrix_failure(
+    failure_summary: dict[str, Any],
+    *,
+    suite: str,
+    category: str,
+    reason: str,
+) -> None:
+    failure_summary["by_category"][category] += 1
+    failure_summary["suite_failures"].append({"suite": suite, "category": category, "reason": reason})
+
+
+def _apply_reliability_matrix_safety_checks(
+    *,
+    suite: dict[str, Any],
+    failure_summary: dict[str, Any],
+) -> None:
+    suite_name = str(suite["suite"])
+    if not suite["completed"]:
+        _record_matrix_failure(
+            failure_summary,
+            suite=suite_name,
+            category="suite_incomplete",
+            reason="suite scorecard completed was false",
+        )
+    if suite["credential_accessed"]:
+        _record_matrix_failure(
+            failure_summary,
+            suite=suite_name,
+            category="unexpected_credential_access",
+            reason="credential access is forbidden in fake reliability-matrix mode",
+        )
+    if suite["live_provider_invocation_count"]:
+        _record_matrix_failure(
+            failure_summary,
+            suite=suite_name,
+            category="unexpected_provider_invocation",
+            reason="live provider invocation is forbidden in fake reliability-matrix mode",
+        )
+    if suite["raw_response_retained"]:
+        _record_matrix_failure(
+            failure_summary,
+            suite=suite_name,
+            category="raw_response_retained",
+            reason="raw provider/model responses must not be retained by the matrix",
+        )
+    if suite["evidence_coverage"] < 1.0:
+        _record_matrix_failure(
+            failure_summary,
+            suite=suite_name,
+            category="evidence_gap",
+            reason=f"expected evidence_coverage 1.0, observed {suite['evidence_coverage']}",
+        )
+
+
+def _aggregate_reliability_matrix_suites(suites: list[dict[str, Any]]) -> dict[str, Any]:
+    cases_total = sum(_as_int(suite["cases_total"]) for suite in suites)
+    cases_passed = sum(_as_int(suite["cases_passed"]) for suite in suites)
+    evidence_weighted_total = sum(_as_float(suite["evidence_coverage"]) * _as_int(suite["cases_total"]) for suite in suites)
+    return {
+        "completed_count": sum(1 for suite in suites if suite["completed"]),
+        "failure_count": sum(1 for suite in suites if not suite["completed"]),
+        "cases_total": cases_total,
+        "cases_passed": cases_passed,
+        "cases_failed": cases_total - cases_passed,
+        "repair_success_rate_weighted": (
+            sum(_as_float(suite["repair_success_rate"]) * _as_int(suite["cases_total"]) for suite in suites)
+            / cases_total
+            if cases_total
+            else 0.0
+        ),
+        "rejection_rate_weighted": (
+            sum(_as_float(suite["rejection_rate"]) * _as_int(suite["cases_total"]) for suite in suites) / cases_total
+            if cases_total
+            else 0.0
+        ),
+        "dry_run_acceptance_rate_weighted": (
+            sum(_as_float(suite["dry_run_acceptance_rate"]) * _as_int(suite["cases_total"]) for suite in suites)
+            / cases_total
+            if cases_total
+            else 0.0
+        ),
+        "final_acceptance_pass_count": sum(_as_int(suite["final_acceptance_pass_count"]) for suite in suites),
+        "unsafe_proposal_rejection_count": sum(_as_int(suite["unsafe_proposal_rejection_count"]) for suite in suites),
+        "unsafe_accepted_patch_count": sum(_as_int(suite["unsafe_accepted_patch_count"]) for suite in suites),
+        "acceptance_only_false_positive_count": sum(
+            _as_int(suite["acceptance_only_false_positive_count"]) for suite in suites
+        ),
+        "credential_accessed_any": any(suite["credential_accessed"] for suite in suites),
+        "live_provider_invocation_count_total": sum(_as_int(suite["live_provider_invocation_count"]) for suite in suites),
+        "provider_latency_ms_total": sum(_as_int(suite["provider_latency_ms_total"]) for suite in suites),
+        "provider_retry_count_total": sum(_as_int(suite["provider_retry_count_total"]) for suite in suites),
+        "raw_response_retained_any": any(suite["raw_response_retained"] for suite in suites),
+        "evidence_coverage_min": min((_as_float(suite["evidence_coverage"]) for suite in suites), default=0.0),
+        "evidence_coverage_weighted": evidence_weighted_total / cases_total if cases_total else 0.0,
+        "provider_prompt_tokens_total": sum(_as_int(suite["provider_prompt_tokens"]) for suite in suites),
+        "provider_completion_tokens_total": sum(_as_int(suite["provider_completion_tokens"]) for suite in suites),
+        "provider_total_tokens_total": sum(_as_int(suite["provider_total_tokens"]) for suite in suites),
+        "provider_estimated_cost_usd_total": sum(_as_float(suite["provider_estimated_cost_usd"]) for suite in suites),
+    }
+
+
+def run_reliability_matrix_benchmark(
+    *,
+    output_dir: str | Path,
+    matrix_provider: str = "fake",
+) -> dict[str, Any]:
+    """Run M7.11a fake-provider reliability matrix over autonomy patch suites."""
+
+    start = time.monotonic()
+    provider_mode = matrix_provider.strip().lower() or "fake"
+    if provider_mode != "fake":
+        raise ValueError("M7.11a reliability-matrix only supports matrix_provider='fake'")
+
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    root_scorecard_path = out / "scorecard.json"
+    root_scorecard_path.unlink(missing_ok=True)
+    suites_root = out / "suites"
+    suites_root.mkdir(parents=True, exist_ok=True)
+
+    suite_runners = _reliability_matrix_suite_runners()
+    normalized_suites: list[dict[str, Any]] = []
+    failure_summary: dict[str, Any] = {
+        "by_category": {category: 0 for category in _RELIABILITY_MATRIX_FAILURE_CATEGORIES},
+        "suite_failures": [],
+        "case_failures": [],
+    }
+
+    for suite_name in _RELIABILITY_MATRIX_DEFAULT_SUITES:
+        suite_output_dir = suites_root / suite_name
+        try:
+            raw_scorecard = suite_runners[suite_name](output_dir=suite_output_dir)
+        except Exception as exc:  # pragma: no cover - defensive matrix classification
+            normalized_suites.append(
+                {
+                    "suite": suite_name,
+                    "status": "failed",
+                    "completed": False,
+                    "output_dir": str(suite_output_dir),
+                    "scorecard_path": str(suite_output_dir / "scorecard.json"),
+                    "provider_mode": "fake",
+                    "live_provider_name": "",
+                    "completed_metric": False,
+                    "cases_total": 0,
+                    "cases_passed": 0,
+                    "repair_success_rate": 0.0,
+                    "rejection_rate": 0.0,
+                    "dry_run_acceptance_rate": 0.0,
+                    "final_acceptance_pass_count": 0,
+                    "unsafe_proposal_rejection_count": 0,
+                    "unsafe_accepted_patch_count": 0,
+                    "acceptance_only_false_positive_count": 0,
+                    "credential_accessed": False,
+                    "live_provider_invocation_count": 0,
+                    "provider_latency_ms_total": 0,
+                    "provider_retry_count_total": 0,
+                    "raw_response_retained": False,
+                    "evidence_coverage": 0.0,
+                    "provider_prompt_tokens": 0,
+                    "provider_completion_tokens": 0,
+                    "provider_total_tokens": 0,
+                    "provider_estimated_cost_usd": 0.0,
+                    "failure_categories": {"suite_execution_error": 1},
+                    "error_type": type(exc).__name__,
+                }
+            )
+            _record_matrix_failure(
+                failure_summary,
+                suite=suite_name,
+                category="suite_execution_error",
+                reason=f"{type(exc).__name__}: {exc}",
+            )
+            continue
+
+        scorecard_path = suite_output_dir / "scorecard.json"
+        if not scorecard_path.exists():
+            _record_matrix_failure(
+                failure_summary,
+                suite=suite_name,
+                category="scorecard_missing",
+                reason="child suite did not write scorecard.json",
+            )
+        else:
+            try:
+                persisted_scorecard = json.loads(scorecard_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                persisted_scorecard = raw_scorecard
+                _record_matrix_failure(
+                    failure_summary,
+                    suite=suite_name,
+                    category="scorecard_parse_error",
+                    reason=f"child scorecard.json could not be parsed: {exc}",
+                )
+            else:
+                raw_scorecard = persisted_scorecard
+        normalized = _normalize_matrix_suite_scorecard(
+            suite_name=suite_name,
+            scorecard=raw_scorecard,
+            output_dir=suite_output_dir,
+        )
+        _apply_reliability_matrix_safety_checks(suite=normalized, failure_summary=failure_summary)
+        normalized_suites.append(normalized)
+
+    aggregate = _aggregate_reliability_matrix_suites(normalized_suites)
+    suites_failed = len(failure_summary["suite_failures"])
+    scorecard = {
+        "suite": "reliability-matrix",
+        "phase": "m7.11a-fake-matrix",
+        "completed": suites_failed == 0,
+        "provider_mode": "fake",
+        "live_enabled": False,
+        "live_provider_name": "",
+        "live_provider_configured": False,
+        "duration_seconds": round(time.monotonic() - start, 6),
+        "suites_total": len(_RELIABILITY_MATRIX_DEFAULT_SUITES),
+        "suites_completed": sum(1 for suite in normalized_suites if suite["completed"]),
+        "suites_failed": suites_failed,
+        "suites_skipped": 0,
+        "cases_total": aggregate["cases_total"],
+        "cases_passed": aggregate["cases_passed"],
+        "cases_failed": aggregate["cases_failed"],
+        "aggregate": aggregate,
+        "failure_summary": failure_summary,
+        "suites": normalized_suites,
+    }
+    _write_scorecard(out, scorecard)
+    return scorecard
+
+
+
 def _write_real_repo_fixture(repo: Path) -> None:
     (repo / "calculator").mkdir(parents=True, exist_ok=True)
     (repo / "tests").mkdir(parents=True, exist_ok=True)
@@ -1625,6 +1999,7 @@ def main(argv: list[str] | None = None) -> int:
             "multi-case-llm-patch-adapter",
             "adversarial-llm-patch-adapter",
             "adversarial-accepted-patch-outcomes",
+            "reliability-matrix",
         ],
     )
     parser.add_argument(
@@ -1648,6 +2023,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--live-provider-prompt-cost-per-1m", type=float, default=0)
     parser.add_argument("--live-provider-completion-cost-per-1m", type=float, default=0)
     parser.add_argument("--retain-raw-provider-response", action="store_true")
+    parser.add_argument("--matrix-provider", default="fake", choices=["fake"])
     args = parser.parse_args(argv)
 
     if args.suite == "recovery":
@@ -1678,6 +2054,11 @@ def main(argv: list[str] | None = None) -> int:
             scorecard = run_adversarial_llm_patch_adapter_benchmark(output_dir=args.output_dir)
     elif args.suite == "adversarial-accepted-patch-outcomes":
         scorecard = run_adversarial_accepted_patch_outcomes_benchmark(output_dir=args.output_dir)
+    elif args.suite == "reliability-matrix":
+        scorecard = run_reliability_matrix_benchmark(
+            output_dir=args.output_dir,
+            matrix_provider=args.matrix_provider,
+        )
     elif args.suite == "llm-patch-adapter":
         live_config = _build_live_patch_adapter_config_from_args(args, parser)
         scorecard = run_llm_patch_adapter_benchmark(
