@@ -1046,6 +1046,7 @@ def propose_patch_plan_with_model(
     max_schema_repair_attempts: int = 0,
     allow_multi_file_edits: bool = False,
     retain_raw_response: bool = False,
+    allowed_target_paths: set[str] | None = None,
 ) -> LlmPatchProposalResult:
     """Ask a model callable for PatchProposal JSON and dry-run validate it.
 
@@ -1128,6 +1129,7 @@ def propose_patch_plan_with_model(
         proposals,
         requested_acceptance_test=acceptance_test,
         allow_multi_file_edits=allow_multi_file_edits,
+        allowed_target_paths=allowed_target_paths,
     )
     plan = RepositoryActionPlan(objective=objective, proposals=proposals)
     dry_run = plan.dry_run(repo_root=repo_root)
@@ -1276,10 +1278,17 @@ def _policy_validation_reasons(
     *,
     requested_acceptance_test: str,
     allow_multi_file_edits: bool,
+    allowed_target_paths: set[str] | None = None,
 ) -> list[str]:
     reasons: list[str] = []
     if len(proposals) > 1 and not allow_multi_file_edits:
         reasons.append("multi-file proposals require allow_multi_file_edits=True")
+    if allowed_target_paths is not None:
+        normalized_allowed = {str(Path(path).as_posix()) for path in allowed_target_paths}
+        for proposal in proposals:
+            if Path(proposal.target_path).as_posix() not in normalized_allowed:
+                reasons.append("target_path must be one of requested file_snippets")
+                break
     for proposal in proposals:
         if proposal.acceptance_test != requested_acceptance_test:
             reasons.append("acceptance_test must exactly match requested acceptance_test")

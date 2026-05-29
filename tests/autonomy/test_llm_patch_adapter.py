@@ -112,6 +112,29 @@ def test_unsafe_path_is_rejected_by_existing_dry_run_validator(tmp_path):
     assert result.filesystem_modified is False
 
 
+def test_target_path_outside_allowed_snippet_paths_is_rejected_without_filesystem_change(tmp_path):
+    repo = _fixture_repo(tmp_path)
+    (repo / "other.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    response = json.loads(_valid_response())
+    response["target_path"] = "other.py"
+
+    result = propose_patch_plan_with_model(
+        objective="repair add",
+        pytest_failure_output="AssertionError",
+        file_snippets={"module.py": "def add(a, b):\n    return a - b\n"},
+        acceptance_test="python -m pytest -q tests",
+        model_callable=lambda request: json.dumps(response),
+        repo_root=repo,
+        allowed_target_paths={"module.py"},
+    )
+
+    assert result.parse_success is True
+    assert result.dry_run_accepted is False
+    assert "target_path must be one of requested file_snippets" in result.validation_reasons
+    assert result.filesystem_modified is False
+    assert (repo / "other.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a - b\n"
+
+
 def test_missing_old_text_is_rejected_before_or_during_dry_run(tmp_path):
     repo = _fixture_repo(tmp_path)
     response = json.loads(_valid_response())
